@@ -1,0 +1,74 @@
+"""Provider orchestration for Home Library.
+
+Координирует поиск по ISBN через несколько провайдеров с fallback-логикой:
+Labirint → Piter → Google Books (параллельно), затем DuckDuckGo.
+"""
+
+import asyncio
+import logging
+
+import httpx
+
+from home_library.domain.models import BookRecord
+from home_library.providers.ddg import fetch_from_ddg
+from home_library.providers.google_books import fetch_from_google_books
+from home_library.providers.labirint import fetch_from_labirint
+from home_library.providers.piter import fetch_from_piter
+
+logger = logging.getLogger(__name__)
+
+
+async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
+    """Ищет книгу по ISBN, параллельно опрашивая основные провайдеры.
+
+    Основные провайдеры (Labirint, Piter, Google Books) запускаются
+    параллельно. Результат выбирается по приоритету. Если ни один
+    не вернул данных — делается fallback на DuckDuckGo.
+
+    Args:
+        isbn: ISBN-код книги (10 или 13 цифр).
+
+    Returns:
+        ``BookRecord`` с данными или ``None``, если ни один
+        провайдер не нашёл книгу.
+
+    Example::
+
+        >>> book = await fetch_book_by_isbn("9785389073814")
+        >>> if book:
+        ...     print(f"{book.author} — {book.title}")
+    """
+    logger.info("Начинаю поиск книги по ISBN %s", isbn)
+
+    # Порядок приоритета: результат первого по индексу побеждает.
+    primary_providers = [
+        ("Лабиринт", fetch_from_labirint),
+        ("Piter", fetch_from_piter),
+        ("Google Books", fetch_from_google_books),
+    ]
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        # Запускаем основные провайдеры параллельно
+        results = await asyncio.gather(
+            *(provider(isbn, client) for _name, provider in primary_providers),
+            return_exceptions=True,
+        )
+
+        # Выбираем первый успешный по приоритету
+        for (name, _provider), result in zip(primary_providers, results, strict=False):
+            if isinstance(result, BaseException):
+                logger.warning("Провайдер %s вернул ошибку для ISBN %s: %s", name, isbn, result)
+                continue
+            if result is not None:
+                logger.info("ISBN %s найден через %s: %r", isbn, name, result.title)
+                return result
+
+        # DuckDuckGo — менее надёжный fallback, запускаем отдельно
+        logger.info("Основные провайдеры не нашли ISBN %s, пробую DuckDuckGo", isbn)
+        book = await fetch_from_ddg(isbn, client)
+        if book:
+            logger.info("ISBN %s найден через DuckDuckGo: %r", isbn, book.title)
+            return book
+
+    logger.info("ISBN %s не найден ни в одном из провайдеров", isbn)
+    return None
