@@ -4,6 +4,7 @@
 и пытается извлечь название и автора из заголовков.
 """
 
+import html
 import logging
 import re
 from http import HTTPStatus
@@ -16,6 +17,23 @@ from home_library.domain.models import BookRecord
 MIN_MEANINGFUL_TITLE_LENGTH = 3
 
 logger = logging.getLogger(__name__)
+
+ALPINA_SERIES_PREFIX_PATTERN = re.compile(r"^АНФ\.", re.IGNORECASE)
+MARKETPLACE_BOOK_PREFIX_PATTERN = re.compile(
+    r"^Нехудожественная книга\s+[А-ЯЁA-Za-z-]+\s+",
+    re.IGNORECASE,
+)
+AGE_MARK_PATTERN = re.compile(r"\s*\(\d+\+\)")
+ARTICLE_SUFFIX_PATTERN = re.compile(r"\s+арт\.\s*\d{10,13}\s*$", re.IGNORECASE)
+EDITION_SUFFIX_PATTERN = re.compile(r"\.\s*\d+-е изд\..*$", re.IGNORECASE)
+AUTHOR_LABEL_PATTERN = re.compile(
+    r"\bавтор\s+(?P<author>[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+){1,2}?)(?=\s+(?:издательство|isbn|категория)\b|[.,;]|$)",
+    re.IGNORECASE,
+)
+AMAZON_AUTHOR_PATTERN = re.compile(
+    r":\s*97[89]\d{10}\s*:\s*(?P<author>[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){1,2})\s*:\s*Books",
+)
+TITLE_NOISE_PATTERN = re.compile(r"/|\bизд\b", re.IGNORECASE)
 
 
 def _clean_ddg_title(raw_title: str) -> str:
@@ -56,11 +74,64 @@ def _clean_ddg_title(raw_title: str) -> str:
     cleaned_title = cleaned_title.strip(config.STRIP_CHARS)
     # Убираем доменный префикс вроде "ozon.ru: "
     cleaned_title = config.TITLE_PREFIX_PATTERN.sub("", cleaned_title)
+    cleaned_title = ALPINA_SERIES_PREFIX_PATTERN.sub("", cleaned_title)
+    cleaned_title = MARKETPLACE_BOOK_PREFIX_PATTERN.sub("", cleaned_title)
+    cleaned_title = AGE_MARK_PATTERN.sub("", cleaned_title)
+    cleaned_title = ARTICLE_SUFFIX_PATTERN.sub("", cleaned_title)
+    cleaned_title = EDITION_SUFFIX_PATTERN.sub("", cleaned_title)
     # Убираем завершающие многоточия "..."
-    return config.TITLE_SUFFIX_PATTERN.sub("", cleaned_title)
+    cleaned_title = config.TITLE_SUFFIX_PATTERN.sub("", cleaned_title)
+    return cleaned_title.strip(config.STRIP_CHARS)
 
 
-def _extract_ddg_book(titles: list[str], isbn: str) -> BookRecord | None:
+def _normalize_author(author: str, *, from_author_label: bool = False) -> str:
+    """Нормализует автора, извлечённого из выдачи DuckDuckGo."""
+    normalized_author = html.unescape(author).strip(config.STRIP_CHARS + ":;,")
+    if not from_author_label:
+        return normalized_author
+
+    parts = normalized_author.split()
+    if len(parts) != 2:
+        return normalized_author
+    if not all(config.CYRILLIC_PATTERN.search(part) for part in parts):
+        return normalized_author
+    if any("." in part for part in parts):
+        return normalized_author
+
+    # В сниппетах каталогов метка «Автор» часто идёт в формате «Фамилия Имя».
+    return f"{parts[1]} {parts[0]}"
+
+
+def _extract_author_from_snippets(snippets: list[str]) -> str:
+    """Пытается извлечь автора из сниппетов результатов DuckDuckGo."""
+    for raw_snippet in snippets:
+        snippet = html.unescape(raw_snippet)
+        author_match = AUTHOR_LABEL_PATTERN.search(snippet)
+        if author_match:
+            return _normalize_author(
+                author_match.group("author"),
+                from_author_label=True,
+            )
+
+    for raw_snippet in snippets:
+        snippet = html.unescape(raw_snippet)
+        author_match = AMAZON_AUTHOR_PATTERN.search(snippet)
+        if author_match:
+            return _normalize_author(author_match.group("author"))
+
+    return ""
+
+
+def _title_noise_score(title: str) -> int:
+    """Возвращает грубую оценку шумности заголовка из поисковой выдачи."""
+    return len(TITLE_NOISE_PATTERN.findall(title))
+
+
+def _extract_ddg_book(
+    titles: list[str],
+    isbn: str,
+    snippets: list[str] | None = None,
+) -> BookRecord | None:
     """Пытается извлечь книгу из набора заголовков результатов DuckDuckGo.
 
     Алгоритм:
@@ -118,7 +189,11 @@ def _extract_ddg_book(titles: list[str], isbn: str) -> BookRecord | None:
     lowered = [title.lower() for title in cleaned]
     best = max(
         cleaned,
-        key=lambda candidate: (lowered.count(candidate.lower()), len(candidate)),
+        key=lambda candidate: (
+            lowered.count(candidate.lower()),
+            -_title_noise_score(candidate),
+            len(candidate),
+        ),
     )
 
     # Шаг 4: ищем автора из пар «автор — название»
@@ -130,6 +205,8 @@ def _extract_ddg_book(titles: list[str], isbn: str) -> BookRecord | None:
     # Если точного совпадения нет — берём первого автора из пар
     if not author and em_dash_parts:
         author = em_dash_parts[0][0]
+    if not author and snippets:
+        author = _extract_author_from_snippets(snippets)
 
     return BookRecord(
         title=best,
@@ -176,15 +253,26 @@ async def fetch_from_ddg(isbn: str, client: httpx.AsyncClient) -> BookRecord | N
             )
             return None
 
-        # Извлекаем текст заголовков из HTML результатов
+        # Извлекаем текст заголовков и сниппетов из HTML результатов.
         titles_html = re.findall(
             r'class="result__a"[^>]*>(.*?)</a',
             resp.text,
             re.DOTALL,
         )
-        # Убираем HTML-теги из заголовков и ограничиваем количество
-        titles = [config.TITLE_HTML_PATTERN.sub("", title).strip() for title in titles_html[: config.SEARCH_LIMIT]]
-        return _extract_ddg_book(titles, isbn)
+        snippets_html = re.findall(
+            r'class="result__snippet"[^>]*>(.*?)</(?:a|div)>',
+            resp.text,
+            re.DOTALL,
+        )
+        titles = [
+            html.unescape(config.TITLE_HTML_PATTERN.sub("", title)).strip()
+            for title in titles_html[: config.SEARCH_LIMIT]
+        ]
+        snippets = [
+            html.unescape(config.TITLE_HTML_PATTERN.sub("", snippet)).strip()
+            for snippet in snippets_html[: config.SEARCH_LIMIT]
+        ]
+        return _extract_ddg_book(titles, isbn, snippets=snippets)
 
     except httpx.HTTPError as exc:
         logger.warning(
