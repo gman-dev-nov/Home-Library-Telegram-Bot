@@ -15,6 +15,7 @@ from home_library import config
 from home_library.domain.models import BookRecord
 
 MIN_MEANINGFUL_TITLE_LENGTH = 3
+AUTHOR_NAME_PARTS_COUNT = 2
 
 logger = logging.getLogger(__name__)
 
@@ -91,14 +92,14 @@ def _normalize_author(author: str, *, from_author_label: bool = False) -> str:
         return normalized_author
 
     parts = normalized_author.split()
-    if len(parts) != 2:
+    if len(parts) != AUTHOR_NAME_PARTS_COUNT:
         return normalized_author
     if not all(config.CYRILLIC_PATTERN.search(part) for part in parts):
         return normalized_author
     if any("." in part for part in parts):
         return normalized_author
 
-    # В сниппетах каталогов метка «Автор» часто идёт в формате «Фамилия Имя».
+    # После метки author имя часто приходит как "Фамилия Имя".
     return f"{parts[1]} {parts[0]}"
 
 
@@ -144,6 +145,7 @@ def _extract_ddg_book(
     Args:
         titles: Список заголовков результатов поиска.
         isbn: ISBN для записи в результат.
+        snippets: Список сниппетов результатов поиска для fallback по автору.
 
     Returns:
         ``BookRecord`` с извлечёнными данными или ``None``,
