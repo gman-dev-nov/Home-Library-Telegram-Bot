@@ -244,6 +244,25 @@ class TestCleanDdgTitle:
     def test_strips_multiple_separators(self):
         assert ddg._clean_ddg_title("Война и мир | Литрес - Ozon") == "Война и мир"
 
+    def test_strips_alpina_series_article_and_age_marks(self):
+        assert (
+            ddg._clean_ddg_title(
+                "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+            )
+            == "От 0 до 5.Простые подсказки для умных родителей"
+        )
+
+    def test_strips_article_suffix_without_alpina_prefix(self):
+        assert ddg._clean_ddg_title("Просто книга арт. 9785916717099") == "Просто книга"
+
+    def test_strips_marketplace_prefix_and_edition_suffix(self):
+        assert (
+            ddg._clean_ddg_title(
+                "Нехудожественная книга Альпина От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т.",
+            )
+            == "От 0 до 5: Простые подсказки для умных родителей"
+        )
+
 
 class TestExtractDdgBook:
     def test_with_author_via_emdash(self):
@@ -266,6 +285,53 @@ class TestExtractDdgBook:
         assert result is not None
         assert result.title == "Война и мир"
         assert result.author == ""
+
+    def test_extracts_author_from_snippet(self):
+        titles = [
+            "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд ...",
+        ]
+        snippets = [
+            "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+        ]
+
+        result = ddg._extract_ddg_book(titles, "9785916717099", snippets=snippets)
+
+        assert result is not None
+        assert result.title == "От 0 до 5.Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    def test_prefers_cleaner_title_when_frequency_is_equal(self):
+        titles = [
+            "Чистое название",
+            "Чистое название / служебный хвост изд ...",
+        ]
+
+        result = ddg._extract_ddg_book(titles, "9785171234567")
+
+        assert result is not None
+        assert result.title == "Чистое название"
+
+    def test_extracts_specific_alpina_non_fiction_book(self):
+        titles = [
+            "Amazon.com: Ot 0 do 5 : prostye podskazki dlya umnyh roditeley ...",
+            "От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т.",
+            "Нехудожественная книга Альпина От 0 до 5. Простые подсказки для умных ...",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд ...",
+            "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+        ]
+        snippets = [
+            "Amazon.com: Ot 0 do 5 : prostye podskazki dlya umnyh roditeley: 9785916717099: Trejsi Katchlou: Books",
+            "Купить Учебники.Словари.Энциклопедии От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т. Катчлоу Трейси 9785916717099",
+            "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд-во, Автор 0, книга, isbn:9785916717099,",
+        ]
+
+        result = ddg._extract_ddg_book(titles, "9785916717099", snippets=snippets)
+
+        assert result is not None
+        assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
 
     def test_non_cyrillic_filtered_returns_none(self):
         titles = [
@@ -300,6 +366,26 @@ class TestFetchFromDdg:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is not None
         assert result.title == "Война и мир"
+
+    @pytest.mark.asyncio
+    async def test_success_with_author_from_snippet(self):
+        html = """
+        <html>
+        <body>
+        <a class="result__a" href="https://example.com">АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099</a>
+        <a class="result__snippet" href="https://example.com">Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина</a>
+        </body>
+        </html>
+        """
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, text=html),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await ddg.fetch_from_ddg("9785916717099", client)
+
+        assert result is not None
+        assert result.title == "От 0 до 5.Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
 
     @pytest.mark.asyncio
     async def test_http_error_returns_none(self):
