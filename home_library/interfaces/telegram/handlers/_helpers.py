@@ -1,6 +1,8 @@
 """Общие константы, протоколы и вспомогательные функции Telegram-хендлеров."""
 
 import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from io import BytesIO
 from typing import Any, Protocol, cast
 
@@ -18,6 +20,17 @@ from telegram.ext import ContextTypes
 from home_library.services.export import export_library
 
 logger = logging.getLogger(__name__)
+
+PENDING_ISBN_HINT_KEY = "pending_isbn_hint"
+
+
+@dataclass(frozen=True)
+class PendingIsbnHint:
+    """Состояние ожидания подсказки от пользователя по не найденному ISBN."""
+
+    isbn: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
 
 EDIT_CALLBACK_MIN_PARTS = 3
 OPTIONAL_USER_ID_INDEX = 3

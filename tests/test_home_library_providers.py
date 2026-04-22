@@ -1,10 +1,21 @@
 """Tests for provider helpers."""
 
+import builtins as _builtins
+
 import httpx
 import pytest
 
 from home_library.domain.models import BookRecord
-from home_library.providers import barcode, ddg, google_books, labirint, lookup, piter
+from home_library.providers import (
+    _serp_parser,
+    barcode,
+    ddg,
+    google_books,
+    labirint,
+    lookup,
+    piter,
+    yandex,
+)
 
 # ---------------------------------------------------------------------------
 # Barcode
@@ -231,47 +242,61 @@ class TestParseLabirintBookPage:
 # ---------------------------------------------------------------------------
 
 
-class TestCleanDdgTitle:
+class TestCleanTitle:
     def test_strips_shop_suffix(self):
-        assert ddg._clean_ddg_title("Война и мир - Ozon") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир - Ozon") == "Война и мир"
 
     def test_strips_domain_prefix(self):
-        assert ddg._clean_ddg_title("ozon.ru: Война и мир") == "Война и мир"
+        assert _serp_parser._clean_title("ozon.ru: Война и мир") == "Война и мир"
 
     def test_strips_trailing_ellipsis(self):
-        assert ddg._clean_ddg_title("Война и мир...") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир...") == "Война и мир"
 
     def test_strips_multiple_separators(self):
-        assert ddg._clean_ddg_title("Война и мир | Литрес - Ozon") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир | Литрес - Ozon") == "Война и мир"
 
     def test_strips_alpina_series_article_and_age_marks(self):
         assert (
-            ddg._clean_ddg_title(
+            _serp_parser._clean_title(
                 "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
             )
             == "От 0 до 5.Простые подсказки для умных родителей"
         )
 
     def test_strips_article_suffix_without_alpina_prefix(self):
-        assert ddg._clean_ddg_title("Просто книга арт. 9785916717099") == "Просто книга"
+        assert _serp_parser._clean_title("Просто книга арт. 9785916717099") == "Просто книга"
 
     def test_strips_marketplace_prefix_and_edition_suffix(self):
         assert (
-            ddg._clean_ddg_title(
+            _serp_parser._clean_title(
                 "Нехудожественная книга Альпина От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т.",
             )
             == "От 0 до 5: Простые подсказки для умных родителей"
         )
 
+    def test_strips_kupit_v_suffix_and_publisher(self):
+        assert (
+            _serp_parser._clean_title("Мужские правила Марк Мэнсон - купить в Альпина.")
+            == "Мужские правила Марк Мэнсон"
+        )
 
-class TestExtractDdgBook:
+    def test_strips_publisher_suffix_alpina(self):
+        assert (
+            _serp_parser._clean_title(
+                "Мужские правила: Отношения, секс, психология Альпина...",
+            )
+            == "Мужские правила: Отношения, секс, психология"
+        )
+
+
+class TestExtractBookFromSerp:
     def test_with_author_via_emdash(self):
         titles = [
             "Толстой — Война и мир",
             "Война и мир | Лабиринт",
             "Война и мир купить",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is not None
         assert result.title == "Война и мир"
         assert result.author == "Толстой"
@@ -281,7 +306,7 @@ class TestExtractDdgBook:
             "Война и мир | Лабиринт",
             "Война и мир - Ozon",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is not None
         assert result.title == "Война и мир"
         assert result.author == ""
@@ -295,7 +320,11 @@ class TestExtractDdgBook:
             "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
         ]
 
-        result = ddg._extract_ddg_book(titles, "9785916717099", snippets=snippets)
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785916717099",
+            snippets=snippets,
+        )
 
         assert result is not None
         assert result.title == "От 0 до 5.Простые подсказки для умных родителей"
@@ -307,7 +336,7 @@ class TestExtractDdgBook:
             "Чистое название / служебный хвост изд ...",
         ]
 
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
 
         assert result is not None
         assert result.title == "Чистое название"
@@ -327,7 +356,11 @@ class TestExtractDdgBook:
             "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд-во, Автор 0, книга, isbn:9785916717099,",
         ]
 
-        result = ddg._extract_ddg_book(titles, "9785916717099", snippets=snippets)
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785916717099",
+            snippets=snippets,
+        )
 
         assert result is not None
         assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
@@ -338,11 +371,11 @@ class TestExtractDdgBook:
             "War and Peace - Amazon",
             "War and Peace | eBay",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is None
 
     def test_empty_titles_returns_none(self):
-        result = ddg._extract_ddg_book([], "9785171234567")
+        result = _serp_parser.extract_book_from_serp([], "9785171234567")
         assert result is None
 
 
@@ -413,6 +446,154 @@ class TestFetchFromDdg:
         transport = httpx.MockTransport(raise_error)
         async with httpx.AsyncClient(transport=transport) as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
+        assert result is None
+
+
+class TestFetchFromDdgWithContext:
+    @pytest.mark.asyncio
+    async def test_query_uses_isbn_plus_hint(self):
+        seen_queries: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_queries.append(request.url.params.get("q", ""))
+            return httpx.Response(200, text=DDG_SEARCH_HTML)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await ddg.fetch_from_ddg_with_context(
+                "9785171234567",
+                "Мужские правила",
+                client,
+            )
+        assert seen_queries == ["9785171234567 Мужские правила"]
+
+    @pytest.mark.asyncio
+    async def test_empty_hint_falls_back_to_isbn_only(self):
+        seen_queries: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_queries.append(request.url.params.get("q", ""))
+            return httpx.Response(200, text=DDG_SEARCH_HTML)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            await ddg.fetch_from_ddg_with_context("9785171234567", "   ", client)
+        assert seen_queries == ["9785171234567"]
+
+    @pytest.mark.asyncio
+    async def test_alpina_9785961449136_regression(self):
+        html = """
+        <html>
+        <body>
+        <a class="result__a" href="https://litres.ru/one">Марк Мэнсон — Мужские правила: Отношения, секс, психология</a>
+        <a class="result__snippet" href="https://litres.ru/one">Марк Мэнсон. Мужские правила: Отношения, секс, психология. ISBN 9785961449136.</a>
+        <a class="result__a" href="https://ozon.ru/two">ozon.ru: Мужские правила: Отношения, секс, психология...</a>
+        <a class="result__snippet" href="https://ozon.ru/two">Автор Мэнсон Марк Издательство Альпина Паблишер ISBN 9785961449136</a>
+        <a class="result__a" href="https://chitai-gorod.ru/three">Мужские правила: Отношения, секс, психология - Читай-город</a>
+        <a class="result__a" href="https://alpina.ru/four">Мужские правила: Отношения, секс, психология — Альпина Паблишер</a>
+        <a class="result__a" href="https://book24.ru/five">Мужские правила: Отношения, секс, психология | Book24</a>
+        </body>
+        </html>
+        """
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, text=html),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await ddg.fetch_from_ddg_with_context(
+                "9785961449136",
+                "Мужские правила",
+                client,
+            )
+        assert result is not None
+        assert result.title == "Мужские правила: Отношения, секс, психология"
+        assert result.author == "Марк Мэнсон"
+        assert result.isbn == "9785961449136"
+
+    @pytest.mark.asyncio
+    async def test_http_error_returns_none(self):
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(500),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await ddg.fetch_from_ddg_with_context(
+                "9785171234567",
+                "hint",
+                client,
+            )
+        assert result is None
+
+
+class TestParseYandexSerp:
+    def test_alpina_9785961449136_regression(self):
+        """Фикстура из живого прогона Playwright для проблемного ISBN."""
+        titles = [
+            "Поиск ISBN 9785961449136",
+            "Мужские правила Марк Мэнсон - купить в Альпина.",
+            "Мужские правила: Отношения, секс, психология Альпина...",
+            "Мужские правила Mark Manson",
+        ]
+        snippets = [
+            "Мужские правила. Марк Мэнсон. ISBN 9785961449136.",
+            "Тип нехудожественная книга Автор Мэнсон Марк издательство Альпина",
+        ]
+        result = yandex._parse_yandex_serp(titles, snippets, "9785961449136")
+        assert result is not None
+        assert result.title == "Мужские правила: Отношения, секс, психология"
+        assert result.author == "Марк Мэнсон"
+        assert result.isbn == "9785961449136"
+
+    def test_alpina_9785916717099_regression(self):
+        """Регрессия: книга, которая уже чинилась ранее через DDG."""
+        titles = [
+            "Search for books by ISBN 9785916717099",
+            "От 0 до 5: Простые подсказки для умных родителей",
+            "От 0 до 5: Простые подсказки для умных родителей",
+            "От 0 до 5 Альпина...",
+        ]
+        snippets = [
+            "Советы Трейси основаны на рекомендациях специалистов.",
+            "Автор Катчлоу Трейси Издательство Альпина",
+        ]
+        result = yandex._parse_yandex_serp(titles, snippets, "9785916717099")
+        assert result is not None
+        assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    def test_service_blocks_filtered(self):
+        titles = [
+            "Поиск ISBN 9785961449136",
+            "Search for books by ISBN",
+            "Связанные запросы",
+        ]
+        result = yandex._parse_yandex_serp(titles, [], "9785961449136")
+        assert result is None
+
+    def test_empty_titles(self):
+        result = yandex._parse_yandex_serp([], [], "9785961449136")
+        assert result is None
+
+
+class TestFetchFromYandex:
+    @pytest.mark.asyncio
+    async def test_disabled_without_flag(self, monkeypatch):
+        monkeypatch.delenv("YANDEX_ENABLED", raising=False)
+        async with httpx.AsyncClient() as client:
+            result = await yandex.fetch_from_yandex("9785961449136", client)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_missing_playwright_returns_none(self, monkeypatch):
+        monkeypatch.setenv("YANDEX_ENABLED", "1")
+        real_import = _builtins.__import__
+
+        def fake_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+            if name.startswith(("playwright", "playwright_stealth")):
+                raise ImportError(f"mocked missing {name}")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        monkeypatch.setattr(_builtins, "__import__", fake_import)
+        async with httpx.AsyncClient() as client:
+            result = await yandex.fetch_from_yandex("9785961449136", client)
         assert result is None
 
 

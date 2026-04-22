@@ -205,9 +205,102 @@ async def test_handle_photo_reports_missing_book_outside_db(test_db, monkeypatch
 
     assert len(driver.replies()) == PHOTO_FLOW_REPLY_COUNT
     assert driver.reply(1)["text"] == (
-        "Книга с ISBN 9789999999999 не найдена.\nПроверил Лабиринт, Питер, Google Books и поиск."
+        "Книга с ISBN 9789999999999 не найдена.\n"
+        "Напиши название, автора или часть — попробую с подсказкой (или /cancel)."
     )
-    assert driver.user_data == {}
+    pending_hint = driver.user_data.get("pending_isbn_hint")
+    assert pending_hint is not None
+    assert pending_hint.isbn == "9789999999999"
+
+
+@pytest.mark.asyncio
+async def test_isbn_hint_flow_resolves_book_via_ddg(test_db, monkeypatch) -> None:
+    """Пользователь подсказал название — книга находится через DDG с контекстом."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    async def fake_fetch_from_ddg_with_context(isbn, hint, _client):
+        assert isbn == "9785961449136"
+        assert hint == "Мужские правила"
+        return BookRecord(
+            title="Мужские правила: Отношения, секс, психология",
+            author="Марк Мэнсон",
+            publisher="",
+            topics="",
+            link="",
+            isbn=isbn,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785961449136")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "fetch_from_ddg_with_context",
+        fake_fetch_from_ddg_with_context,
+    )
+    driver = BotDriver()
+
+    await driver.send_photo()
+    assert driver.user_data.get("pending_isbn_hint") is not None
+
+    await driver.send_text("Мужские правила")
+
+    assert "Мужские правила: Отношения, секс, психология" in driver.last_reply_text()
+    assert "Добавить в каталог?" in driver.last_reply_text()
+    assert driver.user_data.get("pending_isbn_hint") is None
+    assert driver.user_data.get("pending_book") is not None
+
+
+@pytest.mark.asyncio
+async def test_isbn_hint_flow_reports_missing_book_when_ddg_empty(
+    test_db,
+    monkeypatch,
+) -> None:
+    """Если DDG с подсказкой тоже ничего не дал — бот сообщает и очищает state."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    async def fake_fetch_from_ddg_with_context(_isbn, _hint, _client):
+        return None
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9789999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "fetch_from_ddg_with_context",
+        fake_fetch_from_ddg_with_context,
+    )
+    driver = BotDriver()
+
+    await driver.send_photo()
+    await driver.send_text("Подсказка")
+
+    assert driver.last_reply_text() == (
+        "По подсказке тоже ничего не нашлось. Попробуй другой ISBN или добавь книгу вручную."
+    )
+    assert driver.user_data.get("pending_isbn_hint") is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_pending_isbn_hint(test_db, monkeypatch) -> None:
+    """/cancel сбрасывает ожидание подсказки."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9789999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    assert driver.user_data.get("pending_isbn_hint") is not None
+
+    await driver.cancel()
+
+    assert driver.user_data.get("pending_isbn_hint") is None
+    assert driver.last_reply_text() == "Ожидание подсказки по ISBN отменено."
 
 
 @pytest.mark.asyncio
