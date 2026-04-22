@@ -136,6 +136,26 @@ def _build_pending_book(book: BookRecord, *, field: str, value: str) -> BookReco
     return book.model_copy(update={field: value})
 
 
+def _build_pending_book_from_scan_draft(draft: PendingScanDraft) -> BookRecord:
+    """Собирает preview книги напрямую из подтверждённого scan draft."""
+    return BookRecord(
+        title=draft.title,
+        author=draft.author,
+        isbn=re.sub(r"[^0-9Xx]", "", draft.isbn),
+    )
+
+
+def _merge_lookup_result_with_manual_fields(book_data: BookRecord, manual_book: BookRecord) -> BookRecord:
+    """Сохраняет вручную подтверждённые поля поверх данных провайдера."""
+    return book_data.model_copy(
+        update={
+            "isbn": manual_book.isbn or book_data.isbn,
+            "author": manual_book.author or book_data.author,
+            "title": manual_book.title or book_data.title,
+        },
+    )
+
+
 async def _reply_with_pending_book_preview(
     message: Message,
     book: BookRecord,
@@ -151,6 +171,52 @@ async def _reply_with_pending_book_preview(
         disable_web_page_preview=True,
         reply_markup=pending_book_keyboard(pending_book_token),
     )
+
+
+async def _show_added_book_result(query: CallbackQuery, book_id: int) -> None:
+    """Показывает финальное сообщение после успешного добавления книги."""
+    book = get_book_by_id(book_id)
+    if book is None:
+        msg = (
+            f"Книга только что добавлена (id={book_id}), "
+            f"но не может быть прочитана обратно из БД. "
+            f"Возможно, проблема с файлом базы данных."
+        )
+        raise RuntimeError(msg)
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✏️ Заполнить данные",
+                    callback_data=f"edit:{book_id}:menu",
+                ),
+            ],
+        ],
+    )
+    await query.edit_message_text(
+        f"✅ Книга добавлена в каталог (#{book_id}):\n\n{format_book(book)}",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=keyboard,
+    )
+
+
+async def _add_book_and_show_result(query: CallbackQuery, book_data: BookRecord) -> None:
+    """Добавляет книгу в БД и показывает финальную карточку."""
+    try:
+        book_id = add_book(book_data)
+    except Exception:
+        logger.exception(
+            "Ошибка при добавлении книги title=%r в БД",
+            book_data.title,
+        )
+        await query.edit_message_text(
+            "Не удалось добавить книгу в базу данных. Попробуйте позже.",
+        )
+        return
+
+    await _show_added_book_result(query, book_id)
 
 
 async def _prompt_pending_book_field_edit(
@@ -283,19 +349,43 @@ async def _continue_scan_draft(
     query: CallbackQuery,
     draft: PendingScanDraft,
 ) -> None:
-    """Продолжает flow после подтверждения черновика распознавания."""
-    if not any((draft.isbn, draft.author, draft.title)):
+    """Ищет данные книги по текущим полям scan draft."""
+    manual_book = _build_pending_book_from_scan_draft(draft)
+    await _lookup_book_by_fields(
+        update,
+        context,
+        user_data,
+        query,
+        message=_require_callback_message(query),
+        manual_book=manual_book,
+        clear_scan_draft=True,
+    )
+
+
+async def _lookup_book_by_fields(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_data: dict[str, object],
+    query: CallbackQuery,
+    *,
+    message: Message,
+    manual_book: BookRecord,
+    clear_scan_draft: bool = False,
+) -> None:
+    """Ищет информацию о книге по текущим вручную подтверждённым полям."""
+    if not any((manual_book.isbn, manual_book.author, manual_book.title)):
         await query.answer(
             "Заполни хотя бы ISBN, автора или название перед поиском.",
             show_alert=True,
         )
         return
 
-    _clear_scan_draft_state(user_data)
-    await query.edit_message_text("Проверил данные. Продолжаю поиск...")
+    if clear_scan_draft:
+        _clear_scan_draft_state(user_data)
+    user_data.pop(PENDING_ISBN_HINT_KEY, None)
+    await query.edit_message_text("Ищу информацию о книге...")
 
-    message = _require_callback_message(query)
-    normalized_isbn = re.sub(r"[^0-9Xx]", "", draft.isbn)
+    normalized_isbn = re.sub(r"[^0-9Xx]", "", manual_book.isbn)
     if normalized_isbn:
         await message.reply_text(
             f"Ищу книгу по ISBN <b>{escape(normalized_isbn)}</b>...",
@@ -311,11 +401,12 @@ async def _continue_scan_draft(
             return
 
         if book_data:
-            await _present_book_for_isbn(update, context, message, book_data, normalized_isbn)
+            merged_book = _merge_lookup_result_with_manual_fields(book_data, manual_book)
+            await _present_book_for_isbn(update, context, message, merged_book, merged_book.isbn or normalized_isbn)
             return
 
-        if draft.author or draft.title:
-            query_text = " ".join(part for part in [draft.author, draft.title] if part).strip()
+        if manual_book.author or manual_book.title:
+            query_text = " ".join(part for part in [manual_book.author, manual_book.title] if part).strip()
             await message.reply_text("По ISBN книга не нашлась, пробую поиск по автору и названию...")
             await _search_books_from_scan_draft(message, query_text)
             return
@@ -327,7 +418,7 @@ async def _continue_scan_draft(
         )
         return
 
-    query_text = " ".join(part for part in [draft.author, draft.title] if part).strip()
+    query_text = " ".join(part for part in [manual_book.author, manual_book.title] if part).strip()
     await message.reply_text("Ищу книгу по названию и автору...")
     await _search_books_from_scan_draft(message, query_text)
 
@@ -543,15 +634,48 @@ async def handle_scan_draft_callback(  # noqa: PLR0911
         await query.edit_message_text(_build_title_page_verso_prompt())
         return
 
-    if action != "continue":
-        await query.edit_message_text("Ошибка: неизвестное действие проверки данных.")
-        return
-
     if isinstance(user_data.get(SCAN_DRAFT_EDITING_KEY), str):
         await _answer_edit_in_progress(query)
         return
 
-    await _continue_scan_draft(update, context, user_data, query, draft)
+    if action == "confirm":
+        _clear_scan_draft_state(user_data)
+        user_data.pop("pending_book", None)
+        user_data.pop("pending_book_token", None)
+        user_data.pop(PENDING_BOOK_EDITING_KEY, None)
+        user_data.pop(PENDING_ISBN_HINT_KEY, None)
+        book_data = _build_pending_book_from_scan_draft(draft)
+        existing = find_existing_book(book_data.title, book_data.author, isbn=book_data.isbn)
+        if existing is not None:
+            if existing.id is None:
+                msg = f"Существующая книга (title={existing.title!r}) не имеет id. Нарушена целостность данных в БД."
+                raise RuntimeError(msg)
+
+            await query.edit_message_text(
+                f"Книга уже есть в каталоге:\n\n{format_book(existing)}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "✏️ Редактировать",
+                                callback_data=f"edit:{existing.id}:menu",
+                            ),
+                        ],
+                    ],
+                ),
+            )
+            return
+
+        await _add_book_and_show_result(query, book_data)
+        return
+
+    if action == "lookup":
+        await _continue_scan_draft(update, context, user_data, query, draft)
+        return
+
+    await query.edit_message_text("Ошибка: неизвестное действие проверки данных.")
 
 
 async def handle_scan_draft_field_input(
@@ -702,8 +826,26 @@ async def handle_add_book_callback(  # noqa: PLR0911
         await _prompt_pending_book_field_edit(query, user_data, field)
         return
 
-    if action == "add_book_yes" and isinstance(user_data.get(PENDING_BOOK_EDITING_KEY), PendingBookEdit):
+    if action in {"add_book_yes", "add_book_lookup"} and isinstance(
+        user_data.get(PENDING_BOOK_EDITING_KEY),
+        PendingBookEdit,
+    ):
         await _answer_edit_in_progress(query)
+        return
+
+    if action == "add_book_lookup":
+        pending_book = _get_pending_book(user_data, callback_token)
+        if pending_book is None:
+            await query.edit_message_text("Данные книги устарели. Попробуй отправить фото заново.")
+            return
+        await _lookup_book_by_fields(
+            update,
+            context,
+            user_data,
+            query,
+            message=_require_callback_message(query),
+            manual_book=pending_book,
+        )
         return
 
     if action not in {"add_book_yes", "add_book_no"}:
@@ -726,43 +868,7 @@ async def handle_add_book_callback(  # noqa: PLR0911
         )
         return
 
-    try:
-        book_id = add_book(book_data_value)
-    except Exception:
-        logger.exception(
-            "Ошибка при добавлении книги title=%r в БД",
-            book_data_value.title,
-        )
-        await query.edit_message_text(
-            "Не удалось добавить книгу в базу данных. Попробуйте позже.",
-        )
-        return
-
-    book = get_book_by_id(book_id)
-    if book is None:
-        msg = (
-            f"Книга только что добавлена (id={book_id}), "
-            f"но не может быть прочитана обратно из БД. "
-            f"Возможно, проблема с файлом базы данных."
-        )
-        raise RuntimeError(msg)
-
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "✏️ Заполнить данные",
-                    callback_data=f"edit:{book_id}:menu",
-                ),
-            ],
-        ],
-    )
-    await query.edit_message_text(
-        f"✅ Книга добавлена в каталог (#{book_id}):\n\n{format_book(book)}",
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        reply_markup=keyboard,
-    )
+    await _add_book_and_show_result(query, book_data_value)
 
 
 async def handle_edit_callback(
