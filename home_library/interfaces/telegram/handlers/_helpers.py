@@ -22,6 +22,9 @@ from home_library.services.export import export_library
 logger = logging.getLogger(__name__)
 
 PENDING_ISBN_HINT_KEY = "pending_isbn_hint"
+PENDING_SCAN_DRAFT_KEY = "pending_scan_draft"
+SCAN_DRAFT_EDITING_KEY = "scan_draft_editing"
+PENDING_BOOK_EDITING_KEY = "pending_book_editing"
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,27 @@ class PendingIsbnHint:
     """Состояние ожидания подсказки от пользователя по не найденному ISBN."""
 
     isbn: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(slots=True)
+class PendingScanDraft:
+    """Черновик данных книги, распознанных с фото до запуска поиска."""
+
+    token: str
+    isbn: str = ""
+    author: str = ""
+    title: str = ""
+    awaiting_verso_photo: bool = False
+    recognized_from_verso: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(slots=True)
+class PendingBookEdit:
+    """Состояние ручной правки книги перед добавлением в каталог."""
+
+    field: str
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
