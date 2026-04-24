@@ -3,9 +3,11 @@
 import hashlib
 import logging
 
+import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    Message,
     Update,
 )
 from telegram.ext import ContextTypes
@@ -15,7 +17,9 @@ from home_library.interfaces.telegram.formatters import escape, format_book, get
 from home_library.interfaces.telegram.handlers import access as _access
 from home_library.interfaces.telegram.handlers._helpers import (
     EXPORT_CALLBACK_MIN_PARTS,
+    PENDING_ISBN_HINT_KEY,
     SET_CALLBACK_MIN_PARTS,
+    PendingIsbnHint,
     _parse_edit_callback_data,
     _require_callback_query,
     _require_message,
@@ -25,6 +29,7 @@ from home_library.interfaces.telegram.handlers._helpers import (
 )
 from home_library.interfaces.telegram.keyboards import edit_keyboard
 from home_library.providers.barcode import decode_barcode
+from home_library.providers.ddg import fetch_from_ddg_with_context
 from home_library.providers.lookup import fetch_book_by_isbn
 from home_library.storage.sqlite import (
     add_book,
@@ -173,11 +178,62 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if not book_data:
         logger.info("ISBN %s: ни один провайдер не вернул данных", isbn)
+        user_data = _require_user_data(context)
+        user_data[PENDING_ISBN_HINT_KEY] = PendingIsbnHint(isbn=isbn)
         await message.reply_text(
-            f"Книга с ISBN {isbn} не найдена.\nПроверил Лабиринт, Питер, Google Books и поиск.",
+            f"Книга с ISBN {isbn} не найдена.\n"
+            "Напиши название, автора или часть — попробую с подсказкой (или /cancel).",
         )
         return
 
+    await _present_book_for_isbn(update, context, message, book_data, isbn)
+
+
+async def handle_isbn_hint(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    hint: str,
+    pending: PendingIsbnHint,
+) -> None:
+    """Дообходит подсказку от пользователя: ищет книгу по ISBN + hint.
+
+    Используется как safety-net когда первичный поиск по ISBN не нашёл книгу.
+    """
+    message = _require_message(update)
+    logger.info(
+        "Handling ISBN hint isbn=%s hint=%r for %s",
+        pending.isbn,
+        hint,
+        _update_context_repr(update),
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            book_data = await fetch_from_ddg_with_context(pending.isbn, hint, client)
+    except Exception:
+        logger.exception("Ошибка при поиске по подсказке для ISBN %s", pending.isbn)
+        await message.reply_text(
+            "Произошла ошибка при поиске по подсказке. Попробуй ещё раз.",
+        )
+        return
+
+    if not book_data:
+        await message.reply_text(
+            "По подсказке тоже ничего не нашлось. Попробуй другой ISBN или добавь книгу вручную.",
+        )
+        return
+
+    await _present_book_for_isbn(update, context, message, book_data, pending.isbn)
+
+
+async def _present_book_for_isbn(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message: Message,
+    book_data: BookRecord,
+    isbn: str,
+) -> None:
+    """Показывает найденную книгу: либо карточку существующей, либо preview для добавления."""
     existing = find_existing_book(book_data.title, book_data.author, isbn=isbn)
     if existing:
         if existing.id is None:

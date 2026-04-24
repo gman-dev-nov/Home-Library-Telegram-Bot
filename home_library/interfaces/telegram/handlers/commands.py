@@ -13,7 +13,10 @@ from home_library import config
 from home_library.domain.models import EditState
 from home_library.interfaces.telegram.formatters import format_book, get_field_label
 from home_library.interfaces.telegram.handlers import access as _access
+from home_library.interfaces.telegram.handlers import callbacks as _callbacks
 from home_library.interfaces.telegram.handlers._helpers import (
+    PENDING_ISBN_HINT_KEY,
+    PendingIsbnHint,
     _build_export_keyboard,
     _format_telegram_username,
     _require_message,
@@ -189,6 +192,9 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     message = _require_message(update)
     user_data = _require_user_data(context)
+    if user_data.pop(PENDING_ISBN_HINT_KEY, None) is not None:
+        await message.reply_text("Ожидание подсказки по ISBN отменено.")
+        return
     if user_data.pop("awaiting_access_username", None) is not None:
         await message.reply_text("Привязка Telegram username отменена.")
         return
@@ -290,6 +296,23 @@ async def text_search(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> No
     await do_search(update, query)
 
 
+async def _consume_pending_isbn_hint(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_text: str,
+    pending: PendingIsbnHint,
+) -> None:
+    """Обрабатывает подсказку по ISBN: валидирует ввод и делегирует в callbacks."""
+    message = _require_message(update)
+    user_data = _require_user_data(context)
+    user_data.pop(PENDING_ISBN_HINT_KEY, None)
+    hint = message_text.strip()
+    if not hint:
+        await message.reply_text("Пустая подсказка. Попробуй ещё раз или /cancel.")
+        return
+    await _callbacks.handle_isbn_hint(update, context, hint, pending)
+
+
 async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Обрабатывает текстовый ввод при редактировании поля.
 
@@ -300,6 +323,12 @@ async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     message = _require_message(update)
     user_data = _require_user_data(context)
+
+    pending_hint = user_data.get(PENDING_ISBN_HINT_KEY)
+    if isinstance(pending_hint, PendingIsbnHint):
+        await _consume_pending_isbn_hint(update, context, message.text or "", pending_hint)
+        return
+
     awaiting_access_username = user_data.get("awaiting_access_username")
     if awaiting_access_username is True:
         username = (message.text or "").strip()
