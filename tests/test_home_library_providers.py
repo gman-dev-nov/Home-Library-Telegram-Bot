@@ -1,9 +1,13 @@
 """Tests for provider helpers."""
 
 import builtins as _builtins
+import io
+import shutil
+from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image
 
 from home_library.domain.models import BookRecord
 from home_library.providers import (
@@ -14,8 +18,15 @@ from home_library.providers import (
     labirint,
     lookup,
     piter,
+    title_page,
     yandex,
 )
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+OTSU_THRESHOLD_MIN = 50
+OTSU_THRESHOLD_MAX = 200
+PREPROCESS_MIN_VARIANTS = 5
 
 # ---------------------------------------------------------------------------
 # Barcode
@@ -28,6 +39,175 @@ class TestDecodeBarcode:
 
     def test_empty_bytes_returns_none(self):
         assert barcode.decode_barcode(b"") is None
+
+
+class TestTitlePageParsing:
+    def test_extract_isbn_from_text(self):
+        text = "ISBN 978-5-4461-1816-8\nББК 32.973.2-02"
+
+        assert title_page.extract_isbn_from_text(text) == "9785446118168"
+
+    def test_parse_title_page_text_extracts_author_title_and_isbn(self):
+        text = (
+            "C98\n"
+            "Сью Алекс\n"
+            "System Design. Подготовка к сложному интервью. — СПб.: Питер, 2022.\n"
+            "304 с.: ил.\n"
+            "ISBN 978-5-4461-1816-8\n"
+            "ББК 32.973.2-02\n"
+            "УДК 004.41\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785446118168"
+        assert parsed.author == "Сью Алекс"
+        assert parsed.title == "System Design. Подготовка к сложному интервью"
+
+    def test_parse_title_page_text_returns_none_for_noise(self):
+        text = "ББК 32.973.2-02\nУДК 004.41\n© Byte Code LLC"
+
+        assert title_page.parse_title_page_text(text) is None
+
+    def test_parse_title_page_text_strips_control_code_from_title(self):
+        text = (
+            "УДК 159.92\n"
+            "ББК 88.5\n"
+            "Ч-39\n"
+            "Челомова, Надежда Алексеевна.\n"
+            "Ч-39 Книготерапия : научно доказанный метод самопомощи / Надежда Челомова. - Москва : Эксмо, 2025. - 320 с. - (Книжная терапия).\n"
+            "ISBN 978-5-04-219573-0\n"
+            "Чтение может исцелять, вдохновлять и менять жизнь.\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == "Челомова, Надежда Алексеевна"
+        assert parsed.title == "Книготерапия : научно доказанный метод самопомощи"
+
+    def test_parse_title_page_text_prefers_bibliographic_block_near_isbn(self):
+        text = (
+            "УДК 159.9\n"
+            "ББК 88.52\n"
+            "П21\n"
+            "Marianne Power\n"
+            "HELP ME!\n"
+            "One woman's quest to find out if self-help\n"
+            "really can change her life\n"
+            "Copyright © Marianne Power 2018\n"
+            "Пауэр, Мэриэнн.\n"
+            "П21 Какая чушь. Как 12 книг по психологии сначала разрушили мою жизнь, а потом собрали ее заново / Мэриэнн Пауэр; [перевод с английского Я.О. Мышкиной]. - Москва : Эксмо, 2022. - 448 с.\n"
+            "ISBN 978-5-04-161694-6\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785041616946"
+        assert parsed.author == "Пауэр, Мэриэнн"
+        assert (
+            parsed.title
+            == "Какая чушь. Как 12 книг по психологии сначала разрушили мою жизнь, а потом собрали ее заново"
+        )
+
+    def test_parse_title_page_text_discards_low_quality_author_and_title(self):
+        text = "ISBN 978-5-04-219573-0\n_ or _\ner... YAK 159.92 в. .. №: by"
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == ""
+        assert parsed.title == ""
+
+    def test_parse_title_page_image_prefers_best_ocr_candidate(self, monkeypatch):
+        noisy_text = "ISBN 978-5-04-219573-0\n_ or _\ner... YAK 159.92 в. .. №: by"
+        clean_text = (
+            "УДК 159.92\n"
+            "ББК 88.5\n"
+            "Ч-39\n"
+            "Челомова, Надежда Алексеевна.\n"
+            "Ч-39 Книготерапия : научно доказанный метод самопомощи / Надежда Челомова. - Москва : Эксмо, 2025. - 320 с. - (Книжная терапия).\n"
+            "ISBN 978-5-04-219573-0\n"
+        )
+
+        monkeypatch.setattr(
+            title_page,
+            "_extract_text_candidates_from_title_page",
+            lambda _image_bytes: [noisy_text, clean_text],
+        )
+
+        parsed = title_page.parse_title_page_image(b"image-bytes")
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == "Челомова, Надежда Алексеевна"
+        assert parsed.title == "Книготерапия : научно доказанный метод самопомощи"
+
+    def test_strip_ocr_tail_noise_drops_short_garbage_after_terminator(self):
+        cleaned = title_page._strip_ocr_tail_noise("Челомова, Надежда Алексеевна. и: ОЕ")
+
+        assert cleaned == "Челомова, Надежда Алексеевна."
+
+    def test_strip_ocr_tail_noise_drops_garbage_between_two_terminators(self):
+        cleaned = title_page._strip_ocr_tail_noise("Челомова, Надежда Алексеевна. Е.")
+
+        assert cleaned == "Челомова, Надежда Алексеевна."
+
+    def test_strip_ocr_tail_noise_drops_trailing_single_letter_without_terminator(self):
+        cleaned = title_page._strip_ocr_tail_noise("Книготерапия / Надежда Чело- В")
+
+        assert cleaned == "Книготерапия / Надежда Чело-"
+
+    def test_strip_ocr_lead_noise_drops_single_letter_prefix(self):
+        cleaned = title_page._strip_ocr_lead_noise("j Ч-39 Книготерапия : научно доказанный")
+
+        assert cleaned == "Ч-39 Книготерапия : научно доказанный"
+
+    def test_join_hyphenated_lines_merges_word_split(self):
+        joined = title_page._join_hyphenated_lines(
+            ["Надежда Чело-", "мова. — Москва : Эксмо, 2025"],
+        )
+
+        assert joined == ["Надежда Челомова. — Москва : Эксмо, 2025"]
+
+    def test_otsu_threshold_returns_value_between_min_and_max(self):
+        gradient = Image.new("L", (256, 1))
+        for x in range(256):
+            gradient.putpixel((x, 0), x)
+
+        threshold = title_page._otsu_threshold(gradient)
+
+        assert OTSU_THRESHOLD_MIN < threshold < OTSU_THRESHOLD_MAX
+
+    def test_preprocess_image_variants_includes_multiple_unique_variants(self):
+        image = Image.new("L", (200, 280), color=255)
+        for x in range(200):
+            for y in range(140, 280):
+                image.putpixel((x, y), 0)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+
+        variants = title_page._preprocess_image_variants(buffer.getvalue())
+
+        assert len(variants) >= PREPROCESS_MIN_VARIANTS
+
+    @pytest.mark.skipif(
+        shutil.which("tesseract") is None,
+        reason="tesseract is not installed in this environment",
+    )
+    def test_parse_title_page_image_handles_chelomova_photo(self):
+        image_path = FIXTURES_DIR / "title_page_chelomova.jpg"
+
+        parsed = title_page.parse_title_page_image(image_path.read_bytes())
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert "Челомова" in parsed.author
+        assert "Книготерапия" in parsed.title
 
 
 # ---------------------------------------------------------------------------

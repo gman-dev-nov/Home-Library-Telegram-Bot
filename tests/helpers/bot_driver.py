@@ -141,6 +141,8 @@ class BotDriver:
 
         if callback_data.startswith("add_book_"):
             await handlers.handle_add_book_callback(update, self.context)
+        elif callback_data.startswith("scan:"):
+            await handlers.handle_scan_draft_callback(update, self.context)
         elif callback_data.startswith("edit:"):
             await handlers.handle_edit_callback(update, self.context)
         elif callback_data.startswith("set:"):

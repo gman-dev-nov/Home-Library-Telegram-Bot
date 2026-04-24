@@ -15,8 +15,13 @@ from home_library.interfaces.telegram.formatters import format_book, get_field_l
 from home_library.interfaces.telegram.handlers import access as _access
 from home_library.interfaces.telegram.handlers import callbacks as _callbacks
 from home_library.interfaces.telegram.handlers._helpers import (
+    PENDING_BOOK_EDITING_KEY,
     PENDING_ISBN_HINT_KEY,
+    PENDING_SCAN_DRAFT_KEY,
+    SCAN_DRAFT_EDITING_KEY,
+    PendingBookEdit,
     PendingIsbnHint,
+    PendingScanDraft,
     _build_export_keyboard,
     _format_telegram_username,
     _require_message,
@@ -186,7 +191,7 @@ async def remove_access_to_library_command(update: Update, _context: ContextType
     await _access._show_remove_access_command(message)
 
 
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:  # noqa: PLR0911
     """Отменяет активный режим редактирования."""
     if not await _access._ensure_access(update):
         return
@@ -194,6 +199,17 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_data = _require_user_data(context)
     if user_data.pop(PENDING_ISBN_HINT_KEY, None) is not None:
         await message.reply_text("Ожидание подсказки по ISBN отменено.")
+        return
+    pending_scan_draft = user_data.get(PENDING_SCAN_DRAFT_KEY)
+    if isinstance(pending_scan_draft, PendingScanDraft):
+        user_data.pop(PENDING_SCAN_DRAFT_KEY, None)
+        user_data.pop(SCAN_DRAFT_EDITING_KEY, None)
+        await message.reply_text("Проверка распознанных данных отменена.")
+        return
+    pending_book_editing = user_data.get(PENDING_BOOK_EDITING_KEY)
+    if isinstance(pending_book_editing, PendingBookEdit):
+        user_data.pop(PENDING_BOOK_EDITING_KEY, None)
+        await message.reply_text("Редактирование книги перед добавлением отменено.")
         return
     if user_data.pop("awaiting_access_username", None) is not None:
         await message.reply_text("Привязка Telegram username отменена.")
@@ -313,6 +329,77 @@ async def _consume_pending_isbn_hint(
     await _callbacks.handle_isbn_hint(update, context, hint, pending)
 
 
+async def _consume_scan_draft_edit(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    field: str,
+    message_text: str,
+) -> bool:
+    """Передаёт ручной ввод в редактирование полей scan draft."""
+    return await _callbacks.handle_scan_draft_field_input(update, context, field, message_text)
+
+
+async def _consume_pending_book_edit(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    field: str,
+    message_text: str,
+) -> bool:
+    """Передаёт ручной ввод в редактирование preview книги перед добавлением."""
+    return await _callbacks.handle_pending_book_field_input(update, context, field, message_text)
+
+
+async def _handle_non_editing_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_text: str,
+) -> bool:
+    """Обрабатывает текст вне режима DB-редактирования книги."""
+    message = _require_message(update)
+    user_data = _require_user_data(context)
+
+    pending_hint = user_data.get(PENDING_ISBN_HINT_KEY)
+    if isinstance(pending_hint, PendingIsbnHint):
+        await _consume_pending_isbn_hint(update, context, message_text, pending_hint)
+        return True
+
+    scan_draft_editing = user_data.get(SCAN_DRAFT_EDITING_KEY)
+    if isinstance(scan_draft_editing, str):
+        handled = await _consume_scan_draft_edit(update, context, scan_draft_editing, message_text)
+        if handled:
+            return True
+
+    pending_book_editing = user_data.get(PENDING_BOOK_EDITING_KEY)
+    if isinstance(pending_book_editing, PendingBookEdit):
+        handled = await _consume_pending_book_edit(update, context, pending_book_editing.field, message_text)
+        if handled:
+            return True
+
+    awaiting_access_username = user_data.get("awaiting_access_username")
+    if awaiting_access_username is True:
+        username = message_text.strip()
+        admin_user = update.effective_user
+        if admin_user is None:
+            raise RuntimeError("Telegram update не содержит effective_user для настройки доступа.")
+        try:
+            pending_link = upsert_pending_access_link(
+                username,
+                created_by_admin_telegram_user_id=admin_user.id,
+            )
+        except ValueError as exc:
+            await message.reply_text(f"Ошибка: {exc}")
+            return True
+
+        user_data.pop("awaiting_access_username", None)
+        await message.reply_text(
+            f"Ожидаю первое сообщение от {_format_telegram_username(pending_link.expected_telegram_username)}.",
+            reply_markup=_access._build_access_keyboard(),
+        )
+        return True
+
+    return False
+
+
 async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Обрабатывает текстовый ввод при редактировании поля.
 
@@ -324,31 +411,7 @@ async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     message = _require_message(update)
     user_data = _require_user_data(context)
 
-    pending_hint = user_data.get(PENDING_ISBN_HINT_KEY)
-    if isinstance(pending_hint, PendingIsbnHint):
-        await _consume_pending_isbn_hint(update, context, message.text or "", pending_hint)
-        return
-
-    awaiting_access_username = user_data.get("awaiting_access_username")
-    if awaiting_access_username is True:
-        username = (message.text or "").strip()
-        admin_user = update.effective_user
-        if admin_user is None:
-            raise RuntimeError("Telegram update не содержит effective_user для настройки доступа.")
-        try:
-            pending_link = upsert_pending_access_link(
-                username,
-                created_by_admin_telegram_user_id=admin_user.id,
-            )
-        except ValueError as exc:
-            await message.reply_text(f"Ошибка: {exc}")
-            return
-
-        user_data.pop("awaiting_access_username", None)
-        await message.reply_text(
-            f"Ожидаю первое сообщение от {_format_telegram_username(pending_link.expected_telegram_username)}.",
-            reply_markup=_access._build_access_keyboard(),
-        )
+    if await _handle_non_editing_text(update, context, message.text or ""):
         return
 
     editing_value = user_data.get("editing")
