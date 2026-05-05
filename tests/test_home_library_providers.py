@@ -17,6 +17,7 @@ from home_library.providers import (
     google_books,
     labirint,
     lookup,
+    playwright_site_search,
     piter,
     title_page,
     yandex,
@@ -818,6 +819,103 @@ class TestFetchFromYandex:
         assert result is None
 
 
+class TestPlaywrightSiteSearchParsers:
+    def test_parse_livelib_search_page(self):
+        html = """
+        <a href="/book/1008960919-kompleksnoe-ptsr" title="Тамара Макклинток-Гринберг - Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук">
+        Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</a>
+        <a href="/author/2447293-tamara-makklintokgrinberg" title="Тамара Макклинток-Гринберг">Тамара Макклинток-Гринберг</a>
+        """
+
+        result = playwright_site_search._parse_livelib_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert result.link == "https://www.livelib.ru/book/1008960919-kompleksnoe-ptsr"
+
+    def test_parse_mybook_search_page(self):
+        html = """
+        <a href="/author/tamara-makklintok-grinberg/kompleksnoe-ptsr-kak-spravitsya-s-gnevom-i-strahom/">
+        <p>Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</p>
+        </a>
+        <a href="/author/tamara-makklintok-grinberg/">
+        <div>Тамара Макклинток-Гринберг</div>
+        </a>
+        """
+
+        result = playwright_site_search._parse_mybook_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert (
+            result.link
+            == "https://mybook.ru/author/tamara-makklintok-grinberg/kompleksnoe-ptsr-kak-spravitsya-s-gnevom-i-strahom/"
+        )
+
+    def test_extract_labirint_book_url(self):
+        html = '<a class="product-title-link" href="/books/980596/">Комплексное ПТСР</a>'
+
+        result = playwright_site_search._extract_labirint_book_url(html)
+
+        assert result == "https://www.labirint.ru/books/980596/"
+
+    def test_parse_labirint_search_page(self):
+        html = """
+        <a class="product-title-link" href="/books/980596/">Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</a>
+        <a href="/authors/294181/">Макклинток-Гринберг Тамара</a>
+        <a href="/pubhouse/833/">Манн, Иванов и Фербер</a>
+        """
+
+        result = playwright_site_search._parse_labirint_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Макклинток-Гринберг Тамара"
+        assert result.publisher == "Манн, Иванов и Фербер"
+        assert result.link == "https://www.labirint.ru/books/980596/"
+
+
+class TestFetchFromPlaywrightSiteSearch:
+    @pytest.mark.asyncio
+    async def test_disabled_without_flag(self, monkeypatch):
+        monkeypatch.delenv("PLAYWRIGHT_SITE_SEARCH_ENABLED", raising=False)
+        async with httpx.AsyncClient() as client:
+            result = await playwright_site_search.fetch_from_playwright_site_search(
+                "9785002143382",
+                client,
+            )
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_missing_playwright_returns_none(self, monkeypatch):
+        monkeypatch.setenv("PLAYWRIGHT_SITE_SEARCH_ENABLED", "1")
+        real_import = _builtins.__import__
+
+        def fake_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+            if name.startswith(("playwright", "playwright_stealth")):
+                raise ImportError(f"mocked missing {name}")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        monkeypatch.setattr(_builtins, "__import__", fake_import)
+        async with httpx.AsyncClient() as client:
+            result = await playwright_site_search.fetch_from_playwright_site_search(
+                "9785002143382",
+                client,
+            )
+        assert result is None
+
+
 class TestYandexEnrichmentHelpers:
     def test_needs_result_page_enrichment_for_truncated_title(self):
         book = BookRecord(
@@ -957,3 +1055,25 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From DDG"
+
+    @pytest.mark.asyncio
+    async def test_playwright_site_search_runs_before_ddg(self, monkeypatch):
+        async def mock_none(isbn, client):
+            return None
+
+        async def mock_site_search(isbn, client):
+            return BookRecord(title="From LiveLib", isbn=isbn)
+
+        async def mock_ddg(isbn, client):
+            return BookRecord(title="From DDG", isbn=isbn)
+
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_playwright_site_search", mock_site_search)
+        monkeypatch.setattr(lookup, "fetch_from_ddg", mock_ddg)
+
+        result = await lookup.fetch_book_by_isbn("9781234567890")
+        assert result is not None
+        assert result.title == "From LiveLib"
