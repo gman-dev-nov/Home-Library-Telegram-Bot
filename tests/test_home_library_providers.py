@@ -546,6 +546,38 @@ class TestExtractBookFromSerp:
         assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
         assert result.author == "Трейси Катчлоу"
 
+    def test_keeps_author_order_when_snippet_already_has_name_then_surname(self):
+        titles = [
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+        snippets = [
+            "Автор Тамара Макклинток-Гринберг",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785002143382",
+            snippets=snippets,
+        )
+
+        assert result is not None
+        assert result.author == "Тамара Макклинток-Гринберг"
+
+    def test_extracts_author_and_prefers_full_title_for_9785002143382(self):
+        titles = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "МИФ. Комплексное ПТСР, мягкая обложка...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(titles, "9785002143382")
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+
     def test_non_cyrillic_filtered_returns_none(self):
         titles = [
             "War and Peace - Amazon",
@@ -739,6 +771,30 @@ class TestParseYandexSerp:
         assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
         assert result.author == "Трейси Катчлоу"
 
+    def test_9785002143382_regression(self):
+        """Регрессия: Yandex находит книгу, но автор и полный title не должны теряться."""
+        titles = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "МИФ. Комплексное ПТСР, мягкая обложка...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "«Комплексное ПТСР. Как справиться с гневом и страхом...»",
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+        snippets = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+        ]
+
+        result = yandex._parse_yandex_serp(titles, snippets, "9785002143382")
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert result.isbn == "9785002143382"
+
     def test_service_blocks_filtered(self):
         titles = [
             "Поиск ISBN 9785961449136",
@@ -760,6 +816,56 @@ class TestFetchFromYandex:
         async with httpx.AsyncClient() as client:
             result = await yandex.fetch_from_yandex("9785961449136", client)
         assert result is None
+
+
+class TestYandexEnrichmentHelpers:
+    def test_needs_result_page_enrichment_for_truncated_title(self):
+        book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+        titles = [
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+        ]
+
+        assert yandex._needs_result_page_enrichment(book, titles) is True
+
+    def test_merge_result_page_book_prefers_longer_title_and_fills_author(self):
+        base_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом",
+            author="",
+            isbn="9785002143382",
+        )
+        enriched_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+
+        result = yandex._merge_result_page_book(base_book, enriched_book)
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+
+    def test_merge_result_page_book_ignores_longer_storefront_title(self):
+        base_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+        enriched_book = BookRecord(
+            title="Книга издательства МИФ. Комплексное ПТСР, мягкая обложка (Макклинток-Гринберг Тамара) в Пинске",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+
+        result = yandex._merge_result_page_book(base_book, enriched_book)
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
 
     @pytest.mark.asyncio
     async def test_missing_playwright_returns_none(self, monkeypatch):

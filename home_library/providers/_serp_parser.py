@@ -14,6 +14,7 @@ from home_library.domain.models import BookRecord
 
 MIN_MEANINGFUL_TITLE_LENGTH = 3
 AUTHOR_LABEL_WORD_COUNT = 2
+AUTHOR_NAME_PART = r"[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)*"
 
 ALPINA_SERIES_PREFIX_PATTERN = re.compile(r"^АНФ\.", re.IGNORECASE)
 MARKETPLACE_BOOK_PREFIX_PATTERN = re.compile(
@@ -28,13 +29,16 @@ PUBLISHER_SUFFIX_PATTERN = re.compile(
     re.IGNORECASE,
 )
 AUTHOR_LABEL_PATTERN = re.compile(
-    r"\bавтор\s+(?P<author>[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+){1,2}?)(?=\s+(?:издательство|isbn|категория)\b|[.,;]|$)",
+    rf"\bавтор\s+(?P<author>{AUTHOR_NAME_PART}(?:\s+{AUTHOR_NAME_PART}){{1,2}}?)(?=\s+(?:издательство|isbn|категория)\b|[.,;]|$)",
     re.IGNORECASE,
 )
 AMAZON_AUTHOR_PATTERN = re.compile(
     r":\s*97[89]\d{10}\s*:\s*(?P<author>[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){1,2})\s*:\s*Books",
 )
 TITLE_NOISE_PATTERN = re.compile(r"/|\bизд\b", re.IGNORECASE)
+AUTHOR_TITLE_PATTERN = re.compile(
+    rf"^(?P<author>{AUTHOR_NAME_PART}(?:\s+{AUTHOR_NAME_PART}){{1,2}}):\s+(?P<title>.+)$",
+)
 
 
 def _clean_title(raw_title: str) -> str:
@@ -98,6 +102,8 @@ def _normalize_author(author: str, *, from_author_label: bool = False) -> str:
         return normalized_author
     if any("." in part for part in parts):
         return normalized_author
+    if "-" in parts[1] or len(parts[1]) > len(parts[0]) + AUTHOR_LABEL_WORD_COUNT:
+        return normalized_author
 
     # Сниппеты каталогов часто отдают автора в формате «Фамилия Имя» — переворачиваем.
     return f"{parts[1]} {parts[0]}"
@@ -126,6 +132,42 @@ def _extract_author_from_snippets(snippets: list[str]) -> str:
 def _title_noise_score(title: str) -> int:
     """Возвращает грубую оценку шумности заголовка из поисковой выдачи."""
     return len(TITLE_NOISE_PATTERN.findall(title))
+
+
+def _split_author_and_title(cleaned_title: str) -> tuple[str, str] | None:
+    """Пытается разобрать заголовок вида ``Автор: Название``."""
+    author_match = AUTHOR_TITLE_PATTERN.match(cleaned_title)
+    if not author_match:
+        return None
+
+    author = _normalize_author(
+        author_match.group("author"),
+        from_author_label=True,
+    )
+    title = author_match.group("title").strip(config.STRIP_CHARS)
+    if len(title) <= MIN_MEANINGFUL_TITLE_LENGTH:
+        return None
+    return author, title
+
+
+def _looks_truncated(raw_title: str) -> bool:
+    """Определяет, что поисковик обрезал заголовок многоточием."""
+    return "..." in raw_title or "…" in raw_title
+
+
+def _merge_truncated_titles(cleaned_titles: list[str], truncated_titles: set[str]) -> list[str]:
+    """Подменяет усечённые заголовки их более полными вариантами."""
+    merged: list[str] = []
+    for title in cleaned_titles:
+        replacement = title
+        if title in truncated_titles:
+            for candidate in cleaned_titles:
+                if candidate == title:
+                    continue
+                if candidate.lower().startswith(title.lower()) and len(candidate) > len(replacement):
+                    replacement = candidate
+        merged.append(replacement)
+    return merged
 
 
 def extract_book_from_serp(
@@ -169,7 +211,9 @@ def extract_book_from_serp(
         return None
 
     cleaned: list[str] = []
+    truncated_cleaned: set[str] = set()
     em_dash_parts: list[tuple[str, str]] = []
+    author_title_parts: list[tuple[str, str]] = []
     for raw_title in russian_titles:
         cleaned_title = _clean_title(raw_title)
         if len(cleaned_title) <= MIN_MEANINGFUL_TITLE_LENGTH:
@@ -178,11 +222,20 @@ def extract_book_from_serp(
             left, right = cleaned_title.split(" — ", 1)
             em_dash_parts.append((left.strip(), right.strip()))
             cleaned.append(right.strip())
+        elif author_title_part := _split_author_and_title(cleaned_title):
+            author, title = author_title_part
+            author_title_parts.append((author, title))
+            cleaned.append(title)
         else:
             cleaned.append(cleaned_title)
 
+        if _looks_truncated(raw_title):
+            truncated_cleaned.add(cleaned[-1])
+
     if not cleaned:
         return None
+
+    cleaned = _merge_truncated_titles(cleaned, truncated_cleaned)
 
     lowered = [title.lower() for title in cleaned]
     best = max(
@@ -201,6 +254,13 @@ def extract_book_from_serp(
             break
     if not author and em_dash_parts:
         author = em_dash_parts[0][0]
+    if not author:
+        for candidate_author, candidate_title in author_title_parts:
+            if best.lower() == candidate_title.lower() or best.lower().startswith(candidate_title.lower()):
+                author = candidate_author
+                break
+    if not author and author_title_parts:
+        author = author_title_parts[0][0]
     if not author and snippets:
         author = _extract_author_from_snippets(snippets)
 
