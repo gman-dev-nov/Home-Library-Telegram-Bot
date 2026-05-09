@@ -1,10 +1,33 @@
 """Tests for provider helpers."""
 
+import builtins as _builtins
+import io
+import shutil
+from pathlib import Path
+
 import httpx
 import pytest
+from PIL import Image
 
 from home_library.domain.models import BookRecord
-from home_library.providers import barcode, ddg, google_books, labirint, lookup, piter
+from home_library.providers import (
+    _serp_parser,
+    barcode,
+    ddg,
+    google_books,
+    labirint,
+    lookup,
+    piter,
+    playwright_site_search,
+    title_page,
+    yandex,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+OTSU_THRESHOLD_MIN = 50
+OTSU_THRESHOLD_MAX = 200
+PREPROCESS_MIN_VARIANTS = 5
 
 # ---------------------------------------------------------------------------
 # Barcode
@@ -17,6 +40,175 @@ class TestDecodeBarcode:
 
     def test_empty_bytes_returns_none(self):
         assert barcode.decode_barcode(b"") is None
+
+
+class TestTitlePageParsing:
+    def test_extract_isbn_from_text(self):
+        text = "ISBN 978-5-4461-1816-8\nББК 32.973.2-02"
+
+        assert title_page.extract_isbn_from_text(text) == "9785446118168"
+
+    def test_parse_title_page_text_extracts_author_title_and_isbn(self):
+        text = (
+            "C98\n"
+            "Сью Алекс\n"
+            "System Design. Подготовка к сложному интервью. — СПб.: Питер, 2022.\n"
+            "304 с.: ил.\n"
+            "ISBN 978-5-4461-1816-8\n"
+            "ББК 32.973.2-02\n"
+            "УДК 004.41\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785446118168"
+        assert parsed.author == "Сью Алекс"
+        assert parsed.title == "System Design. Подготовка к сложному интервью"
+
+    def test_parse_title_page_text_returns_none_for_noise(self):
+        text = "ББК 32.973.2-02\nУДК 004.41\n© Byte Code LLC"
+
+        assert title_page.parse_title_page_text(text) is None
+
+    def test_parse_title_page_text_strips_control_code_from_title(self):
+        text = (
+            "УДК 159.92\n"
+            "ББК 88.5\n"
+            "Ч-39\n"
+            "Челомова, Надежда Алексеевна.\n"
+            "Ч-39 Книготерапия : научно доказанный метод самопомощи / Надежда Челомова. - Москва : Эксмо, 2025. - 320 с. - (Книжная терапия).\n"
+            "ISBN 978-5-04-219573-0\n"
+            "Чтение может исцелять, вдохновлять и менять жизнь.\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == "Челомова, Надежда Алексеевна"
+        assert parsed.title == "Книготерапия : научно доказанный метод самопомощи"
+
+    def test_parse_title_page_text_prefers_bibliographic_block_near_isbn(self):
+        text = (
+            "УДК 159.9\n"
+            "ББК 88.52\n"
+            "П21\n"
+            "Marianne Power\n"
+            "HELP ME!\n"
+            "One woman's quest to find out if self-help\n"
+            "really can change her life\n"
+            "Copyright © Marianne Power 2018\n"
+            "Пауэр, Мэриэнн.\n"
+            "П21 Какая чушь. Как 12 книг по психологии сначала разрушили мою жизнь, а потом собрали ее заново / Мэриэнн Пауэр; [перевод с английского Я.О. Мышкиной]. - Москва : Эксмо, 2022. - 448 с.\n"
+            "ISBN 978-5-04-161694-6\n"
+        )
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785041616946"
+        assert parsed.author == "Пауэр, Мэриэнн"
+        assert (
+            parsed.title
+            == "Какая чушь. Как 12 книг по психологии сначала разрушили мою жизнь, а потом собрали ее заново"
+        )
+
+    def test_parse_title_page_text_discards_low_quality_author_and_title(self):
+        text = "ISBN 978-5-04-219573-0\n_ or _\ner... YAK 159.92 в. .. №: by"
+
+        parsed = title_page.parse_title_page_text(text)
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == ""
+        assert parsed.title == ""
+
+    def test_parse_title_page_image_prefers_best_ocr_candidate(self, monkeypatch):
+        noisy_text = "ISBN 978-5-04-219573-0\n_ or _\ner... YAK 159.92 в. .. №: by"
+        clean_text = (
+            "УДК 159.92\n"
+            "ББК 88.5\n"
+            "Ч-39\n"
+            "Челомова, Надежда Алексеевна.\n"
+            "Ч-39 Книготерапия : научно доказанный метод самопомощи / Надежда Челомова. - Москва : Эксмо, 2025. - 320 с. - (Книжная терапия).\n"
+            "ISBN 978-5-04-219573-0\n"
+        )
+
+        monkeypatch.setattr(
+            title_page,
+            "_extract_text_candidates_from_title_page",
+            lambda _image_bytes: [noisy_text, clean_text],
+        )
+
+        parsed = title_page.parse_title_page_image(b"image-bytes")
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert parsed.author == "Челомова, Надежда Алексеевна"
+        assert parsed.title == "Книготерапия : научно доказанный метод самопомощи"
+
+    def test_strip_ocr_tail_noise_drops_short_garbage_after_terminator(self):
+        cleaned = title_page._strip_ocr_tail_noise("Челомова, Надежда Алексеевна. и: ОЕ")
+
+        assert cleaned == "Челомова, Надежда Алексеевна."
+
+    def test_strip_ocr_tail_noise_drops_garbage_between_two_terminators(self):
+        cleaned = title_page._strip_ocr_tail_noise("Челомова, Надежда Алексеевна. Е.")
+
+        assert cleaned == "Челомова, Надежда Алексеевна."
+
+    def test_strip_ocr_tail_noise_drops_trailing_single_letter_without_terminator(self):
+        cleaned = title_page._strip_ocr_tail_noise("Книготерапия / Надежда Чело- В")
+
+        assert cleaned == "Книготерапия / Надежда Чело-"
+
+    def test_strip_ocr_lead_noise_drops_single_letter_prefix(self):
+        cleaned = title_page._strip_ocr_lead_noise("j Ч-39 Книготерапия : научно доказанный")
+
+        assert cleaned == "Ч-39 Книготерапия : научно доказанный"
+
+    def test_join_hyphenated_lines_merges_word_split(self):
+        joined = title_page._join_hyphenated_lines(
+            ["Надежда Чело-", "мова. — Москва : Эксмо, 2025"],
+        )
+
+        assert joined == ["Надежда Челомова. — Москва : Эксмо, 2025"]
+
+    def test_otsu_threshold_returns_value_between_min_and_max(self):
+        gradient = Image.new("L", (256, 1))
+        for x in range(256):
+            gradient.putpixel((x, 0), x)
+
+        threshold = title_page._otsu_threshold(gradient)
+
+        assert OTSU_THRESHOLD_MIN < threshold < OTSU_THRESHOLD_MAX
+
+    def test_preprocess_image_variants_includes_multiple_unique_variants(self):
+        image = Image.new("L", (200, 280), color=255)
+        for x in range(200):
+            for y in range(140, 280):
+                image.putpixel((x, y), 0)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+
+        variants = title_page._preprocess_image_variants(buffer.getvalue())
+
+        assert len(variants) >= PREPROCESS_MIN_VARIANTS
+
+    @pytest.mark.skipif(
+        shutil.which("tesseract") is None,
+        reason="tesseract is not installed in this environment",
+    )
+    def test_parse_title_page_image_handles_chelomova_photo(self):
+        image_path = FIXTURES_DIR / "title_page_chelomova.jpg"
+
+        parsed = title_page.parse_title_page_image(image_path.read_bytes())
+
+        assert parsed is not None
+        assert parsed.isbn == "9785042195730"
+        assert "Челомова" in parsed.author
+        assert "Книготерапия" in parsed.title
 
 
 # ---------------------------------------------------------------------------
@@ -231,28 +423,61 @@ class TestParseLabirintBookPage:
 # ---------------------------------------------------------------------------
 
 
-class TestCleanDdgTitle:
+class TestCleanTitle:
     def test_strips_shop_suffix(self):
-        assert ddg._clean_ddg_title("Война и мир - Ozon") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир - Ozon") == "Война и мир"
 
     def test_strips_domain_prefix(self):
-        assert ddg._clean_ddg_title("ozon.ru: Война и мир") == "Война и мир"
+        assert _serp_parser._clean_title("ozon.ru: Война и мир") == "Война и мир"
 
     def test_strips_trailing_ellipsis(self):
-        assert ddg._clean_ddg_title("Война и мир...") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир...") == "Война и мир"
 
     def test_strips_multiple_separators(self):
-        assert ddg._clean_ddg_title("Война и мир | Литрес - Ozon") == "Война и мир"
+        assert _serp_parser._clean_title("Война и мир | Литрес - Ozon") == "Война и мир"
+
+    def test_strips_alpina_series_article_and_age_marks(self):
+        assert (
+            _serp_parser._clean_title(
+                "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+            )
+            == "От 0 до 5.Простые подсказки для умных родителей"
+        )
+
+    def test_strips_article_suffix_without_alpina_prefix(self):
+        assert _serp_parser._clean_title("Просто книга арт. 9785916717099") == "Просто книга"
+
+    def test_strips_marketplace_prefix_and_edition_suffix(self):
+        assert (
+            _serp_parser._clean_title(
+                "Нехудожественная книга Альпина От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т.",
+            )
+            == "От 0 до 5: Простые подсказки для умных родителей"
+        )
+
+    def test_strips_kupit_v_suffix_and_publisher(self):
+        assert (
+            _serp_parser._clean_title("Мужские правила Марк Мэнсон - купить в Альпина.")
+            == "Мужские правила Марк Мэнсон"
+        )
+
+    def test_strips_publisher_suffix_alpina(self):
+        assert (
+            _serp_parser._clean_title(
+                "Мужские правила: Отношения, секс, психология Альпина...",
+            )
+            == "Мужские правила: Отношения, секс, психология"
+        )
 
 
-class TestExtractDdgBook:
+class TestExtractBookFromSerp:
     def test_with_author_via_emdash(self):
         titles = [
             "Толстой — Война и мир",
             "Война и мир | Лабиринт",
             "Война и мир купить",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is not None
         assert result.title == "Война и мир"
         assert result.author == "Толстой"
@@ -262,71 +487,505 @@ class TestExtractDdgBook:
             "Война и мир | Лабиринт",
             "Война и мир - Ozon",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is not None
         assert result.title == "Война и мир"
         assert result.author == ""
+
+    def test_extracts_author_from_snippet(self):
+        titles = [
+            "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд ...",
+        ]
+        snippets = [
+            "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785916717099",
+            snippets=snippets,
+        )
+
+        assert result is not None
+        assert result.title == "От 0 до 5.Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    def test_prefers_cleaner_title_when_frequency_is_equal(self):
+        titles = [
+            "Чистое название",
+            "Чистое название / служебный хвост изд ...",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
+
+        assert result is not None
+        assert result.title == "Чистое название"
+
+    def test_extracts_specific_alpina_non_fiction_book(self):
+        titles = [
+            "Amazon.com: Ot 0 do 5 : prostye podskazki dlya umnyh roditeley ...",
+            "От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т.",
+            "Нехудожественная книга Альпина От 0 до 5. Простые подсказки для умных ...",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд ...",
+            "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+        ]
+        snippets = [
+            "Amazon.com: Ot 0 do 5 : prostye podskazki dlya umnyh roditeley: 9785916717099: Trejsi Katchlou: Books",
+            "Купить Учебники.Словари.Энциклопедии От 0 до 5: Простые подсказки для умных родителей. 3-е изд. Катчлоу Т. Катчлоу Трейси 9785916717099",
+            "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+            "От 0 до 5: Простые подсказки для умных родителей / Раннее развитие изд-во, Автор 0, книга, isbn:9785916717099,",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785916717099",
+            snippets=snippets,
+        )
+
+        assert result is not None
+        assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    def test_keeps_author_order_when_snippet_already_has_name_then_surname(self):
+        titles = [
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+        snippets = [
+            "Автор Тамара Макклинток-Гринберг",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(
+            titles,
+            "9785002143382",
+            snippets=snippets,
+        )
+
+        assert result is not None
+        assert result.author == "Тамара Макклинток-Гринберг"
+
+    def test_extracts_author_and_prefers_full_title_for_9785002143382(self):
+        titles = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "МИФ. Комплексное ПТСР, мягкая обложка...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+
+        result = _serp_parser.extract_book_from_serp(titles, "9785002143382")
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
 
     def test_non_cyrillic_filtered_returns_none(self):
         titles = [
             "War and Peace - Amazon",
             "War and Peace | eBay",
         ]
-        result = ddg._extract_ddg_book(titles, "9785171234567")
+        result = _serp_parser.extract_book_from_serp(titles, "9785171234567")
         assert result is None
 
     def test_empty_titles_returns_none(self):
-        result = ddg._extract_ddg_book([], "9785171234567")
+        result = _serp_parser.extract_book_from_serp([], "9785171234567")
         assert result is None
 
 
-DDG_SEARCH_HTML = """
-<html>
-<body>
-<a class="result__a" href="https://example.com">Толстой — Война и мир</a>
-<a class="result__a" href="https://example.com">Война и мир - Ozon</a>
-</body>
-</html>
-"""
+def _stub_ddgs_text(monkeypatch, results):
+    """Заменяет ``ddg._ddgs_search`` на синхронный stub.
+
+    ``results`` может быть либо list[dict], либо callable(query) -> list[dict].
+    """
+    queries: list[str] = []
+
+    def fake_search(query: str, max_results: int):
+        queries.append(query)
+        if callable(results):
+            return results(query)
+        return results
+
+    monkeypatch.setattr(ddg, "_ddgs_search", fake_search)
+    return queries
 
 
 class TestFetchFromDdg:
     @pytest.mark.asyncio
-    async def test_success(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text=DDG_SEARCH_HTML),
+    async def test_success_extracts_title(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "Толстой — Война и мир",
+                    "body": "Великий русский роман.",
+                    "href": "https://example.com",
+                },
+                {
+                    "title": "Война и мир - Ozon",
+                    "body": "Купить книгу.",
+                    "href": "https://ozon.ru",
+                },
+            ],
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is not None
         assert result.title == "Война и мир"
 
     @pytest.mark.asyncio
-    async def test_http_error_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(500),
+    async def test_success_with_author_from_snippet(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+                    "body": "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+                    "href": "https://example.com",
+                },
+            ],
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
+            result = await ddg.fetch_from_ddg("9785916717099", client)
+
+        assert result is not None
+        assert result.title == "От 0 до 5.Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    @pytest.mark.asyncio
+    async def test_no_results_returns_none(self, monkeypatch):
+        _stub_ddgs_text(monkeypatch, [])
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_results_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text="<html><body></body></html>"),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_ddgs_exception_returns_none(self, monkeypatch):
+        def raising(query: str, max_results: int):
+            msg = "ddgs blew up"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(ddg, "_ddgs_search", raising)
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is None
 
-    @pytest.mark.asyncio
-    async def test_network_error_returns_none(self):
-        def raise_error(_request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("connection refused")
 
-        transport = httpx.MockTransport(raise_error)
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await ddg.fetch_from_ddg("9785171234567", client)
+class TestFetchFromDdgWithContext:
+    @pytest.mark.asyncio
+    async def test_query_uses_isbn_plus_hint(self, monkeypatch):
+        queries = _stub_ddgs_text(
+            monkeypatch,
+            [{"title": "Толстой — Война и мир", "body": "", "href": ""}],
+        )
+        async with httpx.AsyncClient() as client:
+            await ddg.fetch_from_ddg_with_context(
+                "9785171234567",
+                "Мужские правила",
+                client,
+            )
+        assert queries == ["9785171234567 Мужские правила"]
+
+    @pytest.mark.asyncio
+    async def test_empty_hint_falls_back_to_isbn_only(self, monkeypatch):
+        queries = _stub_ddgs_text(
+            monkeypatch,
+            [{"title": "Толстой — Война и мир", "body": "", "href": ""}],
+        )
+        async with httpx.AsyncClient() as client:
+            await ddg.fetch_from_ddg_with_context("9785171234567", "   ", client)
+        assert queries == ["9785171234567"]
+
+    @pytest.mark.asyncio
+    async def test_alpina_9785961449136_regression(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "Марк Мэнсон — Мужские правила: Отношения, секс, психология",
+                    "body": "Марк Мэнсон. Мужские правила: Отношения, секс, психология. ISBN 9785961449136.",
+                    "href": "https://litres.ru/one",
+                },
+                {
+                    "title": "ozon.ru: Мужские правила: Отношения, секс, психология...",
+                    "body": "Автор Мэнсон Марк Издательство Альпина Паблишер ISBN 9785961449136",
+                    "href": "https://ozon.ru/two",
+                },
+                {
+                    "title": "Мужские правила: Отношения, секс, психология - Читай-город",
+                    "body": "",
+                    "href": "https://chitai-gorod.ru/three",
+                },
+            ],
+        )
+        async with httpx.AsyncClient() as client:
+            result = await ddg.fetch_from_ddg_with_context(
+                "9785961449136",
+                "Мужские правила",
+                client,
+            )
+        assert result is not None
+        assert result.title == "Мужские правила: Отношения, секс, психология"
+        assert result.author == "Марк Мэнсон"
+        assert result.isbn == "9785961449136"
+
+    @pytest.mark.asyncio
+    async def test_ddgs_exception_returns_none(self, monkeypatch):
+        def raising(query: str, max_results: int):
+            msg = "ddgs blew up"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(ddg, "_ddgs_search", raising)
+        async with httpx.AsyncClient() as client:
+            result = await ddg.fetch_from_ddg_with_context(
+                "9785171234567",
+                "hint",
+                client,
+            )
+        assert result is None
+
+
+class TestParseYandexSerp:
+    def test_alpina_9785961449136_regression(self):
+        """Фикстура из живого прогона Playwright для проблемного ISBN."""
+        titles = [
+            "Поиск ISBN 9785961449136",
+            "Мужские правила Марк Мэнсон - купить в Альпина.",
+            "Мужские правила: Отношения, секс, психология Альпина...",
+            "Мужские правила Mark Manson",
+        ]
+        snippets = [
+            "Мужские правила. Марк Мэнсон. ISBN 9785961449136.",
+            "Тип нехудожественная книга Автор Мэнсон Марк издательство Альпина",
+        ]
+        result = yandex._parse_yandex_serp(titles, snippets, "9785961449136")
+        assert result is not None
+        assert result.title == "Мужские правила: Отношения, секс, психология"
+        assert result.author == "Марк Мэнсон"
+        assert result.isbn == "9785961449136"
+
+    def test_alpina_9785916717099_regression(self):
+        """Регрессия: книга, которая уже чинилась ранее через DDG."""
+        titles = [
+            "Search for books by ISBN 9785916717099",
+            "От 0 до 5: Простые подсказки для умных родителей",
+            "От 0 до 5: Простые подсказки для умных родителей",
+            "От 0 до 5 Альпина...",
+        ]
+        snippets = [
+            "Советы Трейси основаны на рекомендациях специалистов.",
+            "Автор Катчлоу Трейси Издательство Альпина",
+        ]
+        result = yandex._parse_yandex_serp(titles, snippets, "9785916717099")
+        assert result is not None
+        assert result.title == "От 0 до 5: Простые подсказки для умных родителей"
+        assert result.author == "Трейси Катчлоу"
+
+    def test_9785002143382_regression(self):
+        """Регрессия: Yandex находит книгу, но автор и полный title не должны теряться."""
+        titles = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "МИФ. Комплексное ПТСР, мягкая обложка...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "«Комплексное ПТСР. Как справиться с гневом и страхом...»",
+            "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+        ]
+        snippets = [
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+            "Книга Комплексное ПТСР. Как справиться с гневом...",
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+        ]
+
+        result = yandex._parse_yandex_serp(titles, snippets, "9785002143382")
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert result.isbn == "9785002143382"
+
+    def test_service_blocks_filtered(self):
+        titles = [
+            "Поиск ISBN 9785961449136",
+            "Search for books by ISBN",
+            "Связанные запросы",
+        ]
+        result = yandex._parse_yandex_serp(titles, [], "9785961449136")
+        assert result is None
+
+    def test_empty_titles(self):
+        result = yandex._parse_yandex_serp([], [], "9785961449136")
+        assert result is None
+
+
+class TestFetchFromYandex:
+    @pytest.mark.asyncio
+    async def test_disabled_without_flag(self, monkeypatch):
+        monkeypatch.delenv("YANDEX_ENABLED", raising=False)
+        async with httpx.AsyncClient() as client:
+            result = await yandex.fetch_from_yandex("9785961449136", client)
+        assert result is None
+
+
+class TestPlaywrightSiteSearchParsers:
+    def test_parse_livelib_search_page(self):
+        html = """
+        <a href="/book/1008960919-kompleksnoe-ptsr" title="Тамара Макклинток-Гринберг - Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук">
+        Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</a>
+        <a href="/author/2447293-tamara-makklintokgrinberg" title="Тамара Макклинток-Гринберг">Тамара Макклинток-Гринберг</a>
+        """
+
+        result = playwright_site_search._parse_livelib_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert result.link == "https://www.livelib.ru/book/1008960919-kompleksnoe-ptsr"
+
+    def test_parse_mybook_search_page(self):
+        html = """
+        <a href="/author/tamara-makklintok-grinberg/kompleksnoe-ptsr-kak-spravitsya-s-gnevom-i-strahom/">
+        <p>Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</p>
+        </a>
+        <a href="/author/tamara-makklintok-grinberg/">
+        <div>Тамара Макклинток-Гринберг</div>
+        </a>
+        """
+
+        result = playwright_site_search._parse_mybook_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+        assert (
+            result.link
+            == "https://mybook.ru/author/tamara-makklintok-grinberg/kompleksnoe-ptsr-kak-spravitsya-s-gnevom-i-strahom/"
+        )
+
+    def test_extract_labirint_book_url(self):
+        html = '<a class="product-title-link" href="/books/980596/">Комплексное ПТСР</a>'
+
+        result = playwright_site_search._extract_labirint_book_url(html)
+
+        assert result == "https://www.labirint.ru/books/980596/"
+
+    def test_parse_labirint_search_page(self):
+        html = """
+        <a class="product-title-link" href="/books/980596/">Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук</a>
+        <a href="/authors/294181/">Макклинток-Гринберг Тамара</a>
+        <a href="/pubhouse/833/">Манн, Иванов и Фербер</a>
+        """
+
+        result = playwright_site_search._parse_labirint_search_page(
+            html,
+            "9785002143382",
+        )
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Макклинток-Гринберг Тамара"
+        assert result.publisher == "Манн, Иванов и Фербер"
+        assert result.link == "https://www.labirint.ru/books/980596/"
+
+
+class TestFetchFromPlaywrightSiteSearch:
+    @pytest.mark.asyncio
+    async def test_disabled_without_flag(self, monkeypatch):
+        monkeypatch.delenv("PLAYWRIGHT_SITE_SEARCH_ENABLED", raising=False)
+        async with httpx.AsyncClient() as client:
+            result = await playwright_site_search.fetch_from_playwright_site_search(
+                "9785002143382",
+                client,
+            )
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_missing_playwright_returns_none(self, monkeypatch):
+        monkeypatch.setenv("PLAYWRIGHT_SITE_SEARCH_ENABLED", "1")
+        real_import = _builtins.__import__
+
+        def fake_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+            if name.startswith(("playwright", "playwright_stealth")):
+                raise ImportError(f"mocked missing {name}")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        monkeypatch.setattr(_builtins, "__import__", fake_import)
+        async with httpx.AsyncClient() as client:
+            result = await playwright_site_search.fetch_from_playwright_site_search(
+                "9785002143382",
+                client,
+            )
+        assert result is None
+
+
+class TestYandexEnrichmentHelpers:
+    def test_needs_result_page_enrichment_for_truncated_title(self):
+        book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+        titles = [
+            "Комплексное ПТСР. Как справиться с гневом и страхом...",
+            "Макклинток-Гринберг Тамара: Комплексное птср.",
+        ]
+
+        assert yandex._needs_result_page_enrichment(book, titles) is True
+
+    def test_merge_result_page_book_prefers_longer_title_and_fills_author(self):
+        base_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом",
+            author="",
+            isbn="9785002143382",
+        )
+        enriched_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+
+        result = yandex._merge_result_page_book(base_book, enriched_book)
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+        assert result.author == "Тамара Макклинток-Гринберг"
+
+    def test_merge_result_page_book_ignores_longer_storefront_title(self):
+        base_book = BookRecord(
+            title="Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+        enriched_book = BookRecord(
+            title="Книга издательства МИФ. Комплексное ПТСР, мягкая обложка (Макклинток-Гринберг Тамара) в Пинске",
+            author="Тамара Макклинток-Гринберг",
+            isbn="9785002143382",
+        )
+
+        result = yandex._merge_result_page_book(base_book, enriched_book)
+
+        assert result is not None
+        assert result.title == "Комплексное ПТСР. Как справиться с гневом и страхом и вернуть идентичность. Воркбук"
+
+    @pytest.mark.asyncio
+    async def test_missing_playwright_returns_none(self, monkeypatch):
+        monkeypatch.setenv("YANDEX_ENABLED", "1")
+        real_import = _builtins.__import__
+
+        def fake_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+            if name.startswith(("playwright", "playwright_stealth")):
+                raise ImportError(f"mocked missing {name}")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        monkeypatch.setattr(_builtins, "__import__", fake_import)
+        async with httpx.AsyncClient() as client:
+            result = await yandex.fetch_from_yandex("9785961449136", client)
         assert result is None
 
 
@@ -404,3 +1063,25 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From DDG"
+
+    @pytest.mark.asyncio
+    async def test_playwright_site_search_runs_before_ddg(self, monkeypatch):
+        async def mock_none(isbn, client):
+            return None
+
+        async def mock_site_search(isbn, client):
+            return BookRecord(title="From LiveLib", isbn=isbn)
+
+        async def mock_ddg(isbn, client):
+            return BookRecord(title="From DDG", isbn=isbn)
+
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_playwright_site_search", mock_site_search)
+        monkeypatch.setattr(lookup, "fetch_from_ddg", mock_ddg)
+
+        result = await lookup.fetch_book_by_isbn("9781234567890")
+        assert result is not None
+        assert result.title == "From LiveLib"

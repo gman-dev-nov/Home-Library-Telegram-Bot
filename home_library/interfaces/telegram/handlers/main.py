@@ -108,6 +108,7 @@ def main() -> None:
     app.add_handler(
         CallbackQueryHandler(_callbacks.handle_add_book_callback, pattern="^add_book_"),
     )
+    app.add_handler(CallbackQueryHandler(_callbacks.handle_scan_draft_callback, pattern="^scan:"))
     app.add_handler(CallbackQueryHandler(_callbacks.handle_access_callback, pattern="^access:"))
     app.add_handler(CallbackQueryHandler(_callbacks.handle_remove_access_callback, pattern="^remove_access:"))
     app.add_handler(CallbackQueryHandler(_callbacks.handle_export_callback, pattern="^export:"))

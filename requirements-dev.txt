@@ -5,3 +5,9 @@ mypy==1.20.1
 pytest==9.0.3
 pytest-asyncio==1.3.0
 pytest-cov==7.1.0
+
+# Optional: опциональный Yandex-провайдер через headless Chromium +
+# playwright-stealth. После установки выполнить `playwright install chromium`
+# и включить через `export YANDEX_ENABLED=1`.
+playwright>=1.58
+playwright-stealth>=2.0
