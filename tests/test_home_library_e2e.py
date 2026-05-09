@@ -5,12 +5,12 @@ import pytest
 from home_library import config
 from home_library.domain.models import BookRecord, EditState
 from home_library.interfaces.telegram import handlers
+from home_library.providers.title_page import ParsedTitlePage
 from home_library.storage import sqlite as db
 from home_library.storage import users_sqlite as access_db
 from tests.conftest import make_book
 from tests.helpers.bot_driver import BotDriver
 
-PHOTO_FLOW_REPLY_COUNT = 2
 OWNER_TELEGRAM_USER_ID = 900
 ANNA_TELEGRAM_USER_ID = 901
 ANNA_NEW_TELEGRAM_USER_ID = 902
@@ -70,18 +70,61 @@ async def test_text_search_reports_missing_author_in_demo_db(test_db) -> None:
 
 @pytest.mark.asyncio
 async def test_handle_photo_reports_unreadable_barcode(test_db, monkeypatch) -> None:
-    """Проверяет отрицательную ветку распознавания штрихкода."""
+    """Даже без штрихкода бот показывает черновик для ручной проверки."""
     monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: None)
     driver = BotDriver()
 
     await driver.send_photo()
 
-    assert driver.last_reply_text().startswith("Не удалось распознать штрихкод")
+    assert "Что удалось распознать:" in driver.last_reply_text()
+    assert "ISBN: не найден" in driver.last_reply_text()
+    assert driver.user_data.get("pending_scan_draft") is not None
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_keyboard_separates_confirm_lookup_and_cancel_buttons(test_db, monkeypatch) -> None:
+    """Кнопки подтверждения, поиска и отмены должны быть в отдельных строках."""
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446110773")
+    driver = BotDriver()
+
+    await driver.send_photo()
+
+    reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    assert reply_markup.inline_keyboard[3][0].text == "✅ Всё верно, добавить в библиотеку"
+    assert reply_markup.inline_keyboard[4][0].text == "🔎 Искать информацию"
+    assert reply_markup.inline_keyboard[5][0].text == "❌ Отмена"
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_confirm_adds_book_without_lookup(test_db, monkeypatch) -> None:
+    """Подтверждение scan draft сразу добавляет книгу и не запускает внешний поиск."""
+    calls = 0
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
+        nonlocal calls
+        calls += 1
+        return make_book(title="Чистая архитектура", author="Роберт Мартин", isbn="9785446110773")
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446110773")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[3][0].callback_data
+
+    callback = await driver.click(confirm_callback)
+
+    assert callback.answered is True
+    assert "✅ Книга добавлена в каталог" in callback.edits[0]["text"]
+    assert "📦 ISBN: 9785446110773" in callback.edits[0]["text"]
+    assert calls == 0
+    assert driver.user_data.get("pending_book") is None
+    assert db.find_existing_book("", "", isbn="9785446110773") is not None
 
 
 @pytest.mark.asyncio
 async def test_handle_photo_finds_existing_book_by_barcode_in_db(test_db, monkeypatch) -> None:
-    """Проверяет ветку ISBN, который уже есть в каталоге."""
+    """Кнопка поиска из черновика находит существующую книгу по ISBN."""
 
     async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
         return make_book(
@@ -96,17 +139,21 @@ async def test_handle_photo_finds_existing_book_by_barcode_in_db(test_db, monkey
     driver = BotDriver()
 
     await driver.send_photo()
+    reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    lookup_callback = reply_markup.inline_keyboard[4][0].callback_data
 
-    assert len(driver.replies()) == PHOTO_FLOW_REPLY_COUNT
-    assert "📦 Найден ISBN" in driver.reply(0)["text"]
-    assert "Книга уже есть в каталоге" in driver.reply(1)["text"]
-    assert "Взрослые дети эмоционально незрелых родителей" in driver.reply(1)["text"]
+    callback = await driver.click(lookup_callback)
+
+    assert callback.answered is True
+    assert callback.edits[0]["text"] == "Ищу информацию о книге..."
+    assert "Книга уже есть в каталоге" in driver.last_reply_text()
+    assert "Взрослые дети эмоционально незрелых родителей" in driver.last_reply_text()
     assert "pending_book" not in driver.user_data
 
 
 @pytest.mark.asyncio
 async def test_handle_photo_adds_new_book_by_barcode_after_confirmation(test_db, monkeypatch) -> None:
-    """Проверяет полный flow добавления новой книги по ISBN."""
+    """Проверяет полный flow: черновик -> поиск по ISBN -> preview -> добавление."""
 
     async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
         return make_book(
@@ -123,14 +170,17 @@ async def test_handle_photo_adds_new_book_by_barcode_after_confirmation(test_db,
     driver = BotDriver()
 
     await driver.send_photo()
+    scan_reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    lookup_callback = scan_reply_markup.inline_keyboard[4][0].callback_data
 
-    assert len(driver.replies()) == PHOTO_FLOW_REPLY_COUNT
-    assert "Найдена книга" in driver.reply(1)["text"]
+    await driver.click(lookup_callback)
+
+    assert "Найдена книга" in driver.last_reply_text()
     pending_book = driver.user_data.get("pending_book")
     assert isinstance(pending_book, BookRecord)
     assert pending_book.title == "Чистая архитектура"
-    reply_markup = driver.reply(1)["kwargs"]["reply_markup"]
-    confirm_callback = reply_markup.inline_keyboard[0][0].callback_data
+    reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    confirm_callback = reply_markup.inline_keyboard[3][0].callback_data
 
     callback = await driver.click(confirm_callback)
 
@@ -141,8 +191,8 @@ async def test_handle_photo_adds_new_book_by_barcode_after_confirmation(test_db,
 
 
 @pytest.mark.asyncio
-async def test_handle_photo_rejects_stale_add_book_confirmation(test_db, monkeypatch) -> None:
-    """Старая кнопка подтверждения не должна добавлять новую pending-книгу."""
+async def test_handle_photo_rejects_stale_scan_draft_confirmation(test_db, monkeypatch) -> None:
+    """Старая кнопка поиска из черновика не должна запускать поиск по новым данным."""
     books_by_isbn = {
         "9785446110773": make_book(
             title="Чистая архитектура",
@@ -169,30 +219,31 @@ async def test_handle_photo_rejects_stale_add_book_confirmation(test_db, monkeyp
     driver = BotDriver()
 
     await driver.send_photo()
-    first_reply_markup = driver.reply(1)["kwargs"]["reply_markup"]
-    stale_confirm_callback = first_reply_markup.inline_keyboard[0][0].callback_data
+    first_reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    stale_lookup_callback = first_reply_markup.inline_keyboard[4][0].callback_data
 
     await driver.send_photo()
-    second_reply_markup = driver.reply(1)["kwargs"]["reply_markup"]
-    current_confirm_callback = second_reply_markup.inline_keyboard[0][0].callback_data
+    second_reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    current_lookup_callback = second_reply_markup.inline_keyboard[4][0].callback_data
 
-    stale_callback = await driver.click(stale_confirm_callback)
+    stale_callback = await driver.click(stale_lookup_callback)
 
     assert stale_callback.answered is True
-    assert stale_callback.edits[0]["text"] == "Данные книги устарели. Попробуй отправить фото заново."
+    assert stale_callback.edits[0]["text"] == "Данные распознавания устарели. Отправь фото заново."
     assert db.find_existing_book("Чистая архитектура", "Роберт Мартин", isbn="9785446110773") is None
     assert db.find_existing_book("Clean Code", "Robert C. Martin", isbn="9780132350884") is None
 
-    current_callback = await driver.click(current_confirm_callback)
+    current_callback = await driver.click(current_lookup_callback)
 
     assert current_callback.answered is True
-    assert "✅ Книга добавлена в каталог" in current_callback.edits[0]["text"]
-    assert db.find_existing_book("Clean Code", "Robert C. Martin", isbn="9780132350884") is not None
+    assert current_callback.edits[0]["text"] == "Ищу информацию о книге..."
+    assert "Найдена книга" in driver.last_reply_text()
+    assert db.find_existing_book("Clean Code", "Robert C. Martin", isbn="9780132350884") is None
 
 
 @pytest.mark.asyncio
 async def test_handle_photo_reports_missing_book_outside_db(test_db, monkeypatch) -> None:
-    """Проверяет отрицательную ветку ISBN вне каталога и вне провайдеров."""
+    """По кнопке поиска из черновика бот уходит в fallback с ISBN hint."""
 
     async def fake_fetch_book_by_isbn(_isbn: str) -> None:
         return None
@@ -202,12 +253,429 @@ async def test_handle_photo_reports_missing_book_outside_db(test_db, monkeypatch
     driver = BotDriver()
 
     await driver.send_photo()
+    reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    lookup_callback = reply_markup.inline_keyboard[4][0].callback_data
 
-    assert len(driver.replies()) == PHOTO_FLOW_REPLY_COUNT
-    assert driver.reply(1)["text"] == (
-        "Книга с ISBN 9789999999999 не найдена.\nПроверил Лабиринт, Питер, Google Books и поиск."
+    await driver.click(lookup_callback)
+
+    assert driver.last_reply_text() == (
+        "Книга с ISBN 9789999999999 не найдена.\n"
+        "Напиши название, автора или часть — попробую с подсказкой (или /cancel)."
     )
-    assert driver.user_data == {}
+    pending_hint = driver.user_data.get("pending_isbn_hint")
+    assert pending_hint is not None
+    assert pending_hint.isbn == "9789999999999"
+
+
+@pytest.mark.asyncio
+async def test_isbn_hint_flow_resolves_book_via_ddg(test_db, monkeypatch) -> None:
+    """Пользователь подсказал название — книга находится через DDG с контекстом."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    async def fake_fetch_from_ddg_with_context(isbn, hint, _client):
+        assert isbn == "9785961449136"
+        assert hint == "Мужские правила"
+        return BookRecord(
+            title="Мужские правила: Отношения, секс, психология",
+            author="Марк Мэнсон",
+            publisher="",
+            topics="",
+            link="",
+            isbn=isbn,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785961449136")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "fetch_from_ddg_with_context",
+        fake_fetch_from_ddg_with_context,
+    )
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+    assert driver.user_data.get("pending_isbn_hint") is not None
+
+    await driver.send_text("Мужские правила")
+
+    assert "Мужские правила: Отношения, секс, психология" in driver.last_reply_text()
+    assert "Добавить в каталог?" in driver.last_reply_text()
+    assert driver.user_data.get("pending_isbn_hint") is None
+    assert driver.user_data.get("pending_book") is not None
+
+
+@pytest.mark.asyncio
+async def test_isbn_hint_flow_reports_missing_book_when_ddg_empty(
+    test_db,
+    monkeypatch,
+) -> None:
+    """Если DDG с подсказкой тоже ничего не дал — бот сообщает и очищает state."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    async def fake_fetch_from_ddg_with_context(_isbn, _hint, _client):
+        return None
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9789999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "fetch_from_ddg_with_context",
+        fake_fetch_from_ddg_with_context,
+    )
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+    await driver.send_text("Подсказка")
+
+    assert driver.last_reply_text() == (
+        "По подсказке тоже ничего не нашлось. Попробуй другой ISBN или добавь книгу вручную."
+    )
+    assert driver.user_data.get("pending_isbn_hint") is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_pending_isbn_hint(test_db, monkeypatch) -> None:
+    """/cancel сбрасывает ожидание подсказки."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> None:
+        return None
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9789999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+    assert driver.user_data.get("pending_isbn_hint") is not None
+
+    await driver.cancel()
+
+    assert driver.user_data.get("pending_isbn_hint") is None
+    assert driver.last_reply_text() == "Ожидание подсказки по ISBN отменено."
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_accepts_title_page_verso_photo_and_manual_edit(test_db, monkeypatch) -> None:
+    """Второе фото оборота титульного листа дополняет черновик и допускает ручную правку."""
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446118168")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    verso_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[2][0].callback_data
+    await driver.click(verso_callback)
+
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "parse_title_page_image",
+        lambda _image_bytes: ParsedTitlePage(
+            isbn="9785446118168",
+            author="Сью Алекс",
+            title="System Design. Подготовка к сложному интервью",
+            raw_text="raw",
+        ),
+    )
+    await driver.send_photo(payload=b"verso")
+
+    assert "Распознал данные с оборота титульного листа:" in driver.last_reply_text()
+    assert "Автор: Сью Алекс" in driver.last_reply_text()
+
+    edit_author_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[0][1].callback_data
+    await driver.click(edit_author_callback)
+    assert driver.last_edit_text() == "Сью Алекс"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+
+    await driver.send_text("Алекс Сью")
+
+    assert "Автор: Алекс Сью" in driver.last_reply_text()
+    assert "Распознал данные с оборота титульного листа:" in driver.last_reply_text()
+    assert driver.reply()["kwargs"]["reply_markup"].inline_keyboard[2][0].text == "📖 Прислать другое фото оборота"
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_accepts_manual_edit_for_isbn_and_title_after_verso(test_db, monkeypatch) -> None:
+    """После OCR с оборота можно вручную исправить ISBN и название без потери verso-режима."""
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    verso_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[2][0].callback_data
+    await driver.click(verso_callback)
+
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "parse_title_page_image",
+        lambda _image_bytes: ParsedTitlePage(
+            isbn="9785042195730",
+            author="Челомова, Надежда Алексеевна",
+            title="Книготерапия : научно доказанный метод самопомощи",
+            raw_text="raw",
+        ),
+    )
+    await driver.send_photo(payload=b"verso")
+
+    edit_isbn_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[0][0].callback_data
+    await driver.click(edit_isbn_callback)
+    assert driver.last_edit_text() == "9785042195730"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+    await driver.send_text("978-5-04-219573-1")
+
+    assert "ISBN: 9785042195731" in driver.last_reply_text()
+    assert "Распознал данные с оборота титульного листа:" in driver.last_reply_text()
+
+    edit_title_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[1][0].callback_data
+    await driver.click(edit_title_callback)
+    assert driver.last_edit_text() == "Книготерапия : научно доказанный метод самопомощи"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+    await driver.send_text("Книготерапия")
+
+    assert "Название: Книготерапия" in driver.last_reply_text()
+    assert "Всё верно?" in driver.last_reply_text()
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_confirm_after_verso_edit_adds_book_directly(test_db, monkeypatch) -> None:
+    """После OCR с оборота и ручной правки автора подтверждение сразу добавляет книгу."""
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    verso_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[2][0].callback_data
+    await driver.click(verso_callback)
+
+    monkeypatch.setattr(
+        handlers.callbacks,
+        "parse_title_page_image",
+        lambda _image_bytes: ParsedTitlePage(
+            isbn="9785042195730",
+            author="Челомова, Надежда Алексеевна",
+            title="Книготерапия : научно доказанный метод самопомощи",
+            raw_text="raw",
+        ),
+    )
+    await driver.send_photo(payload=b"verso")
+
+    edit_author_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[0][1].callback_data
+    await driver.click(edit_author_callback)
+    await driver.send_text("Челомова Надежда Алексеевна")
+
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[3][0].callback_data
+    callback = await driver.click(confirm_callback)
+
+    assert "✅ Книга добавлена в каталог" in callback.edits[0]["text"]
+    assert "Челомова Надежда Алексеевна" in callback.edits[0]["text"]
+    assert "Добавить в каталог?" not in callback.edits[0]["text"]
+    assert driver.user_data.get("pending_book") is None
+
+
+@pytest.mark.asyncio
+async def test_scan_draft_blocks_continue_while_field_edit_is_active(test_db, monkeypatch) -> None:
+    """Во время ручной правки scan draft кнопка поиска не должна срабатывать."""
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785042195730")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    reply_markup = driver.reply()["kwargs"]["reply_markup"]
+    lookup_callback = reply_markup.inline_keyboard[4][0].callback_data
+    edit_author_callback = reply_markup.inline_keyboard[0][1].callback_data
+
+    await driver.click(edit_author_callback)
+    callback = await driver.click(lookup_callback)
+
+    assert callback.answer_kwargs == {
+        "text": "Сначала заверши редактирование поля.",
+        "show_alert": True,
+    }
+    assert callback.edits == []
+
+
+@pytest.mark.asyncio
+async def test_pending_book_preview_supports_editing_before_add(test_db, monkeypatch) -> None:
+    """Перед добавлением книги можно исправить ISBN, автора и название."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
+        return make_book(
+            title="System Design. Подготовка к сложному интервью",
+            author="Сью Алекс",
+            publisher="Питер",
+            isbn="9785446118168",
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446118168")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+
+    preview_markup = driver.reply()["kwargs"]["reply_markup"]
+    edit_author_callback = preview_markup.inline_keyboard[0][1].callback_data
+    await driver.click(edit_author_callback)
+    assert driver.last_edit_text() == "Сью Алекс"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+
+    await driver.send_text("Алекс Сью")
+    assert "✍️ Алекс Сью" in driver.last_reply_text()
+    updated_preview_markup = driver.reply()["kwargs"]["reply_markup"]
+
+    edit_isbn_callback = updated_preview_markup.inline_keyboard[0][0].callback_data
+    stale_confirm_callback = preview_markup.inline_keyboard[3][0].callback_data
+    await driver.click(edit_isbn_callback)
+    assert driver.last_edit_text() == "9785446118168"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+    await driver.send_text("978-5-4461-1816-0")
+    assert "📦 ISBN: 9785446118160" in driver.last_reply_text()
+
+    updated_preview_markup = driver.reply()["kwargs"]["reply_markup"]
+    edit_title_callback = updated_preview_markup.inline_keyboard[1][0].callback_data
+    await driver.click(edit_title_callback)
+    assert driver.last_edit_text() == "System Design. Подготовка к сложному интервью"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+    await driver.send_text("System Design")
+    assert "📖 <b>System Design</b>" in driver.last_reply_text()
+
+    stale_callback = await driver.click(stale_confirm_callback)
+    assert stale_callback.edits[0]["text"] == "Данные книги устарели. Попробуй отправить фото заново."
+
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[3][0].callback_data
+    callback = await driver.click(confirm_callback)
+
+    assert "✅ Книга добавлена в каталог" in callback.edits[0]["text"]
+    assert "System Design" in callback.edits[0]["text"]
+    assert "Алекс Сью" in callback.edits[0]["text"]
+    assert "9785446118160" in callback.edits[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_pending_book_lookup_preserves_manual_fields(test_db, monkeypatch) -> None:
+    """Поиск из preview дополняет книгу, но не затирает ручные правки."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
+        return make_book(
+            title="System Design. Подготовка к сложному интервью",
+            author="Сью Алекс",
+            publisher="Питер",
+            isbn="9785446118168",
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446118168")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_scan_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_scan_callback)
+
+    preview_markup = driver.reply()["kwargs"]["reply_markup"]
+    edit_author_callback = preview_markup.inline_keyboard[0][1].callback_data
+    await driver.click(edit_author_callback)
+    await driver.send_text("Алекс Сью")
+
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[2][0].callback_data
+    callback = await driver.click(lookup_callback)
+
+    assert callback.edits[0]["text"] == "Ищу информацию о книге..."
+    assert "📖 <b>System Design. Подготовка к сложному интервью</b>" in driver.last_reply_text()
+    assert "✍️ Алекс Сью" in driver.last_reply_text()
+    assert "🏢 Питер" in driver.last_reply_text()
+    pending_book = driver.user_data.get("pending_book")
+    assert isinstance(pending_book, BookRecord)
+    assert pending_book.author == "Алекс Сью"
+    assert pending_book.publisher == "Питер"
+
+
+@pytest.mark.asyncio
+async def test_pending_book_preview_blocks_add_while_field_edit_is_active(test_db, monkeypatch) -> None:
+    """Во время ручной правки preview книги кнопка добавления не должна срабатывать."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
+        return make_book(
+            title="System Design. Подготовка к сложному интервью",
+            author="Сью Алекс",
+            publisher="Питер",
+            isbn="9785446118168",
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446118168")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+
+    preview_markup = driver.reply()["kwargs"]["reply_markup"]
+    confirm_callback = preview_markup.inline_keyboard[3][0].callback_data
+    edit_author_callback = preview_markup.inline_keyboard[0][1].callback_data
+
+    await driver.click(edit_author_callback)
+    callback = await driver.click(confirm_callback)
+
+    assert callback.answer_kwargs == {
+        "text": "Сначала заверши редактирование поля.",
+        "show_alert": True,
+    }
+    assert callback.edits == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_pending_preview_book_edit(test_db, monkeypatch) -> None:
+    """/cancel сбрасывает режим ручной правки книги перед добавлением."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str) -> BookRecord:
+        return make_book(
+            title="Чистая архитектура",
+            author="Роберт Мартин",
+            publisher="Питер",
+            isbn="9785446110773",
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446110773")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    lookup_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(lookup_callback)
+
+    edit_author_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[0][1].callback_data
+    await driver.click(edit_author_callback)
+    assert driver.last_edit_text() == "Роберт Мартин"
+    assert driver.last_reply_text() == "Введи новое значение:\n(или /cancel для отмены)"
+
+    await driver.cancel()
+
+    assert driver.user_data.get("pending_book_editing") is None
+    assert driver.last_reply_text() == "Редактирование книги перед добавлением отменено."
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_pending_scan_draft(test_db, monkeypatch) -> None:
+    """/cancel сбрасывает ожидание проверки распознанных данных."""
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446118168")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    assert driver.user_data.get("pending_scan_draft") is not None
+
+    await driver.cancel()
+
+    assert driver.user_data.get("pending_scan_draft") is None
+    assert driver.last_reply_text() == "Проверка распознанных данных отменена."
 
 
 @pytest.mark.asyncio
@@ -408,3 +876,66 @@ async def test_non_admin_cannot_add_library_member_or_export(test_db, monkeypatc
 
     await stranger.command("export", "json")
     assert stranger.last_reply_text() == "Извини, у тебя нет доступа к этому боту."
+
+
+# ---------------------------------------------------------------------------
+# Low-confidence routing → scan-draft
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_lookup_routes_to_scan_draft(test_db, monkeypatch) -> None:
+    """Если провайдер вернул низкий confidence — бот не показывает preview, а просит подтверждение."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str):
+        return BookRecord(
+            title="Подозрительный заголовок",
+            author="",
+            isbn="9785999999999",
+            confidence=0.3,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(confirm_callback)
+
+    last = driver.last_message
+    assert last is not None
+    text_chain = " ".join(str(r["text"]) for r in last.replies)
+    assert "Найдена книга" not in text_chain, (
+        f"low-confidence результат не должен показываться как pending preview; replies: {text_chain[:300]}"
+    )
+    assert "проверь" in text_chain.lower() or "уточни" in text_chain.lower(), (
+        f"ожидаем приглашение пользователю проверить данные: {text_chain[:300]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_high_confidence_lookup_shows_pending_preview(test_db, monkeypatch) -> None:
+    """При confidence >= порога поведение прежнее — preview книги."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str):
+        return BookRecord(
+            title="Чистая архитектура",
+            author="Роберт Мартин",
+            publisher="Питер",
+            isbn="9785999999999",
+            confidence=0.92,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(confirm_callback)
+
+    last = driver.last_message
+    assert last is not None
+    text_chain = " ".join(str(r["text"]) for r in last.replies)
+    assert "Найдена книга" in text_chain or "Добавить в каталог" in text_chain
