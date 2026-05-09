@@ -30,6 +30,7 @@ from home_library.interfaces.telegram.handlers.callbacks import (
     handle_export_callback,
     handle_photo,
     handle_remove_access_callback,
+    handle_scan_draft_callback,
     handle_set_callback,
 )
 
@@ -86,6 +87,7 @@ __all__ = [
     "handle_export_callback",
     "handle_photo",
     "handle_remove_access_callback",
+    "handle_scan_draft_callback",
     "handle_set_callback",
     "log_unhandled_error",
     "main",

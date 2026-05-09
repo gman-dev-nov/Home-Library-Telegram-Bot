@@ -4,6 +4,7 @@ import html
 
 from home_library.config import BookEditableField, UserEditableField
 from home_library.domain.models import BookRecord, UserBookDataRecord
+from home_library.interfaces.telegram.handlers._helpers import PendingScanDraft
 from home_library.storage.sqlite import get_user_by_id
 
 
@@ -138,3 +139,20 @@ def get_field_label(field: str, user_id: int | None = None) -> str:
         return user_field.label
 
     return field
+
+
+def format_scan_draft(draft: PendingScanDraft, *, from_verso: bool = False) -> str:
+    """Форматирует черновик распознанных полей для проверки пользователем."""
+    title = "Распознал данные с оборота титульного листа:" if from_verso else "Что удалось распознать:"
+    isbn = escape(draft.isbn) if draft.isbn else "не найден"
+    author = escape(draft.author) if draft.author else "не найден"
+    book_title = escape(draft.title) if draft.title else "не найден"
+    tail = (
+        "Всё верно?"
+        if from_verso
+        else (
+            "Проверь данные перед поиском.\n"
+            "Если они неточные, можно исправить их вручную или прислать фото оборота титульного листа."
+        )
+    )
+    return f"{title}\n\nISBN: {isbn}\nАвтор: {author}\nНазвание: {book_title}\n\n{tail}"

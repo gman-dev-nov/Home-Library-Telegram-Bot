@@ -1,7 +1,8 @@
 """Provider orchestration for Home Library.
 
 Координирует поиск по ISBN через несколько провайдеров с fallback-логикой:
-Labirint → Piter → Google Books (параллельно), затем DuckDuckGo.
+Labirint → Piter → Google Books → Yandex (опционально) параллельно,
+затем Playwright-поиск по книжным сайтам и DuckDuckGo.
 """
 
 import asyncio
@@ -10,10 +11,15 @@ import logging
 import httpx
 
 from home_library.domain.models import BookRecord
+from home_library.providers import publisher_prefix
 from home_library.providers.ddg import fetch_from_ddg
 from home_library.providers.google_books import fetch_from_google_books
 from home_library.providers.labirint import fetch_from_labirint
 from home_library.providers.piter import fetch_from_piter
+from home_library.providers.playwright_site_search import (
+    fetch_from_playwright_site_search,
+)
+from home_library.providers.yandex import fetch_from_yandex
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +47,16 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
     logger.info("Начинаю поиск книги по ISBN %s", isbn)
 
     # Порядок приоритета: результат первого по индексу побеждает.
-    primary_providers = [
+    # Яндекс подключён опционально через env YANDEX_ENABLED=1 — без флага
+    # провайдер мгновенно возвращает None и не замедляет гонку.
+    # При известном префиксе ISBN провайдер издательства идёт первым.
+    default_chain: list[publisher_prefix.NamedProvider] = [
         ("Лабиринт", fetch_from_labirint),
         ("Piter", fetch_from_piter),
         ("Google Books", fetch_from_google_books),
+        ("Яндекс", fetch_from_yandex),
     ]
+    primary_providers = publisher_prefix.provider_chain_for_isbn(default_chain, isbn)
 
     async with httpx.AsyncClient(timeout=10) as client:
         # Запускаем основные провайдеры параллельно
@@ -63,8 +74,14 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
                 logger.info("ISBN %s найден через %s: %r", isbn, name, result.title)
                 return result
 
+        logger.info("Основные провайдеры не нашли ISBN %s, пробую Playwright site search", isbn)
+        book = await fetch_from_playwright_site_search(isbn, client)
+        if book:
+            logger.info("ISBN %s найден через Playwright site search: %r", isbn, book.title)
+            return book
+
         # DuckDuckGo — менее надёжный fallback, запускаем отдельно
-        logger.info("Основные провайдеры не нашли ISBN %s, пробую DuckDuckGo", isbn)
+        logger.info("Playwright site search не нашел ISBN %s, пробую DuckDuckGo", isbn)
         book = await fetch_from_ddg(isbn, client)
         if book:
             logger.info("ISBN %s найден через DuckDuckGo: %r", isbn, book.title)
