@@ -21,6 +21,7 @@ from home_library.providers.piter import fetch_from_piter
 from home_library.providers.playwright_site_search import (
     fetch_from_playwright_site_search,
 )
+from home_library.providers.rsl_rkp import fetch_from_rsl_rkp
 from home_library.providers.yandex import fetch_from_yandex
 
 logger = logging.getLogger(__name__)
@@ -61,9 +62,12 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
     logger.info("Начинаю поиск книги по ISBN %s", isbn)
 
     # Порядок приоритета: результат первого по индексу побеждает.
-    # Яндекс подключён опционально через env YANDEX_ENABLED=1 — без флага
-    # провайдер мгновенно возвращает None и не замедляет гонку.
+    # РГБ — национальный депозитарий, для префикса 978-5-… покрывает
+    # больше, чем любой одиночный коммерческий каталог. Яндекс подключён
+    # опционально через env YANDEX_ENABLED=1 — без флага провайдер
+    # мгновенно возвращает None и не замедляет гонку.
     primary_providers = [
+        ("РГБ", fetch_from_rsl_rkp),
         ("Лабиринт", fetch_from_labirint),
         ("Piter", fetch_from_piter),
         ("Google Books", fetch_from_google_books),

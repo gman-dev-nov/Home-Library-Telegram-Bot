@@ -52,6 +52,15 @@ export YANDEX_ENABLED=1
 ```
 Без `YANDEX_ENABLED` провайдер Yandex мгновенно возвращает `None` и не замедляет гонку.
 
+Каталог РГБ (search.rsl.ru) опрашивается первым в основной гонке и
+включён по умолчанию. Чтобы выключить (например, на нестабильной сети):
+
+```bash
+export RSL_RKP_ENABLED=0
+```
+
+С `RSL_RKP_ENABLED=0` провайдер не делает ни одного сетевого вызова.
+
 Notes:
 
 - If `venv/` is absent, create it instead of assuming it exists.
