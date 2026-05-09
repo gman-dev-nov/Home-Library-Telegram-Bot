@@ -43,6 +43,15 @@ export LIBRARY_BOT_TOKEN="<token>"
 export LIBRARY_BOT_ADMIN_USERNAME="<admin username>"
 python -m home_library
 ```
+
+Optional Yandex provider via Playwright (для ISBN, не находящихся в основных каталогах):
+```bash
+python -m pip install -r requirements-dev.txt   # включает playwright, playwright-stealth
+playwright install chromium
+export YANDEX_ENABLED=1
+```
+Без `YANDEX_ENABLED` провайдер Yandex мгновенно возвращает `None` и не замедляет гонку.
+
 Notes:
 
 - If `venv/` is absent, create it instead of assuming it exists.
