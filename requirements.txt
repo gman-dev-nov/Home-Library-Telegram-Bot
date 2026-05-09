@@ -7,3 +7,7 @@ pydantic==2.13.2
 PyYAML==6.0.3
 python-dotenv==1.2.2
 isbnlib>=3.10
+# isbnlib 3.10.x читает entry points через pkg_resources, который setuptools 81+
+# выпилил. До миграции isbnlib на importlib.metadata держим setuptools<81 —
+# иначе isbnlib.meta() падает с ModuleNotFoundError: pkg_resources.
+setuptools<81
