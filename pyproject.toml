@@ -65,3 +65,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["isbnlib", "isbnlib.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["defusedxml", "defusedxml.*"]
+ignore_missing_imports = true

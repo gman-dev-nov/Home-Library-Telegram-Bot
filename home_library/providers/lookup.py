@@ -15,6 +15,7 @@ from home_library.providers import publisher_prefix
 from home_library.providers._merge import merge_book_records
 from home_library.providers._score import score_book_record
 from home_library.providers.ddg import fetch_from_ddg
+from home_library.providers.flibusta import fetch_from_flibusta
 from home_library.providers.google_books import fetch_from_google_books
 from home_library.providers.labirint import fetch_from_labirint
 from home_library.providers.open_library import fetch_from_open_library
@@ -107,8 +108,15 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
             logger.info("ISBN %s найден через Playwright site search: %r", isbn, book.title)
             return _with_confidence(book, source="Playwright site search")
 
+        # Flibusta — опциональный OPDS-источник для редких/самиздат-книг
+        logger.info("Playwright site search не нашел ISBN %s, пробую Flibusta OPDS", isbn)
+        book = await fetch_from_flibusta(isbn, client)
+        if book:
+            logger.info("ISBN %s найден через Flibusta: %r", isbn, book.title)
+            return _with_confidence(book, source="Flibusta")
+
         # DuckDuckGo — менее надёжный fallback, запускаем отдельно
-        logger.info("Playwright site search не нашел ISBN %s, пробую DuckDuckGo", isbn)
+        logger.info("Flibusta не нашла ISBN %s, пробую DuckDuckGo", isbn)
         book = await fetch_from_ddg(isbn, client)
         if book:
             logger.info("ISBN %s найден через DuckDuckGo: %r", isbn, book.title)
