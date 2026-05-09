@@ -876,3 +876,99 @@ async def test_non_admin_cannot_add_library_member_or_export(test_db, monkeypatc
 
     await stranger.command("export", "json")
     assert stranger.last_reply_text() == "Извини, у тебя нет доступа к этому боту."
+
+
+# ---------------------------------------------------------------------------
+# /addmanually — ручное добавление без OCR/lookup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_addmanually_full_flow_writes_book_to_db(test_db) -> None:
+    """Команда /addmanually проводит пользователя по полям и сохраняет книгу."""
+    driver = BotDriver()
+
+    await driver.command("addmanually")
+    assert "название" in driver.last_reply_text().lower()
+
+    await driver.send_text("Чистый код")
+    assert "автор" in driver.last_reply_text().lower()
+
+    await driver.send_text("Роберт Мартин")
+    assert "издатель" in driver.last_reply_text().lower()
+
+    await driver.send_text("Питер")
+    assert "темы" in driver.last_reply_text().lower()
+
+    await driver.send_text("Программирование")
+    assert "isbn" in driver.last_reply_text().lower()
+
+    await driver.send_text("9785446119547")
+    assert "✅ Книга добавлена" in driver.last_reply_text()
+
+    saved = db.find_existing_book("Чистый код", "Роберт Мартин", isbn="9785446119547")
+    assert saved is not None
+    assert saved.publisher == "Питер"
+    assert saved.topics == "Программирование"
+    assert driver.user_data.get("pending_manual_book") is None
+
+
+@pytest.mark.asyncio
+async def test_addmanually_allows_skipping_isbn_with_dash(test_db) -> None:
+    """ISBN можно пропустить через ввод `-`; остальные поля скипом не закрываются."""
+    driver = BotDriver()
+
+    await driver.command("addmanually")
+    await driver.send_text("Книга без ISBN")
+    await driver.send_text("Иван Иванов")
+    await driver.send_text("Альпина")
+    await driver.send_text("-")  # темы — пусто
+    await driver.send_text("-")  # ISBN — пусто
+
+    assert "✅ Книга добавлена" in driver.last_reply_text()
+    saved = db.find_existing_book("Книга без ISBN", "Иван Иванов")
+    assert saved is not None
+    assert saved.isbn == ""
+    assert saved.topics == ""
+
+
+@pytest.mark.asyncio
+async def test_addmanually_rejects_empty_required_fields(test_db) -> None:
+    """Title и author не пускаются пустыми: бот переспрашивает."""
+    driver = BotDriver()
+
+    await driver.command("addmanually")
+    await driver.send_text("   ")
+    assert "не может быть пустым" in driver.last_reply_text().lower()
+    assert driver.user_data.get("pending_manual_book") is not None
+
+    await driver.send_text("Реальное название")
+    await driver.send_text("")
+    assert "не может быть пустым" in driver.last_reply_text().lower()
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_pending_manual_book(test_db) -> None:
+    """`/cancel` сбрасывает manual-состояние."""
+    driver = BotDriver()
+
+    await driver.command("addmanually")
+    await driver.send_text("Какое-то название")
+
+    await driver.command("cancel")
+    assert "ручное добавление" in driver.last_reply_text().lower()
+    assert driver.user_data.get("pending_manual_book") is None
+
+
+@pytest.mark.asyncio
+async def test_addmanually_blocked_by_active_scan_draft(test_db, monkeypatch) -> None:
+    """`/addmanually` поверх активного scan-draft даёт явное сообщение."""
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785446110773")
+    driver = BotDriver()
+
+    await driver.send_photo()
+    assert driver.user_data.get("pending_scan_draft") is not None
+
+    await driver.command("addmanually")
+    assert "сначала закрой" in driver.last_reply_text().lower() or "уже идёт" in driver.last_reply_text().lower()
+    assert driver.user_data.get("pending_manual_book") is None

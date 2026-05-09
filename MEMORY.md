@@ -29,6 +29,7 @@
 - Общие паттерны чистки SERP-заголовков и извлечения автора вынесены в `home_library/providers/_serp_parser.py` и переиспользуются DDG и Yandex.
 - Если ни один провайдер не нашёл книгу, бот сохраняет `PendingIsbnHint` в `user_data["pending_isbn_hint"]`, просит подсказку у пользователя и повторяет поиск через `fetch_from_ddg_with_context` (DDG с `q = "{isbn} {hint}"`). `/cancel` сбрасывает ожидание подсказки.
 - Бот умеет экспортировать каталог через `/export` в `json`, `xlsx`, `csv`, `yaml` и `db`; без аргумента показывает inline-кнопки выбора формата, но сам экспорт доступен только админу и не включает `users.db`.
+- `/addmanually` запускает пошаговый ручной ввод книги без OCR и lookup-провайдеров: title (обязателен) → author (обязателен) → publisher → topics → isbn (опц., `-` пропускает поле). Состояние живёт в `user_data["pending_manual_book"]` (`PendingManualBook`); `/cancel` сбрасывает его. Команда отказывается стартовать поверх активного scan-draft, чтобы не путать состояния.
 - У бота есть access control через `/add_access_to_library`: бот всегда работает только по whitelist.
 - Самый первый запуск требует `LIBRARY_BOT_ADMIN_USERNAME=<username>` или `LIBRARY_BOT_ADMIN_TELEGRAM_USER_ID=<числовой id>`; первым в бота должен написать именно этот Telegram-аккаунт, после чего его `telegram_user_id` фиксируется в `users.db` как админский.
 - После фиксации admin `telegram_user_id` обычные перезапуски уже не зависят от этих переменных; они снова нужны только для recovery/bootstrap после потери `users.db`.

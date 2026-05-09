@@ -25,6 +25,7 @@ PENDING_ISBN_HINT_KEY = "pending_isbn_hint"
 PENDING_SCAN_DRAFT_KEY = "pending_scan_draft"
 SCAN_DRAFT_EDITING_KEY = "scan_draft_editing"
 PENDING_BOOK_EDITING_KEY = "pending_book_editing"
+PENDING_MANUAL_BOOK_KEY = "pending_manual_book"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,33 @@ class PendingBookEdit:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+MANUAL_BOOK_FIELDS: tuple[tuple[str, str, bool], ...] = (
+    ("title", "Название книги", True),
+    ("author", "Автор", True),
+    ("publisher", "Издатель (можно `-` для пропуска)", False),
+    ("topics", "Темы (можно `-` для пропуска)", False),
+    ("isbn", "ISBN (можно `-` для пропуска)", False),
+)
+
+
+@dataclass(slots=True)
+class PendingManualBook:
+    """Состояние пошагового ручного ввода книги через ``/addmanually``."""
+
+    next_field_index: int = 0
+    values: dict[str, str] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def is_complete(self) -> bool:
+        """Возвращает ``True``, когда все поля заполнены."""
+        return self.next_field_index >= len(MANUAL_BOOK_FIELDS)
+
+    def current_field(self) -> tuple[str, str, bool]:
+        """Возвращает (имя, человекочитаемая подпись, обязательность) текущего поля."""
+        return MANUAL_BOOK_FIELDS[self.next_field_index]
+
+
 EDIT_CALLBACK_MIN_PARTS = 3
 OPTIONAL_USER_ID_INDEX = 3
 SET_CALLBACK_MIN_PARTS = 5
@@ -65,6 +93,7 @@ ACCESS_SELECT_CALLBACK_MIN_PARTS = 3
 BOT_COMMANDS = [
     BotCommand("start", "Краткая справка"),
     BotCommand("search", "Поиск книги в каталоге"),
+    BotCommand("addmanually", "Добавить книгу вручную"),
     BotCommand("stats", "Статистика каталога"),
     BotCommand("users", "Список пользователей"),
     BotCommand("add_library_member", "Добавить пользователя библиотеки"),
