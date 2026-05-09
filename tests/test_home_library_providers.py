@@ -14,11 +14,12 @@ from home_library.providers import (
     _serp_parser,
     barcode,
     ddg,
+    flibusta,
     google_books,
     labirint,
     lookup,
-    playwright_site_search,
     piter,
+    playwright_site_search,
     title_page,
     yandex,
 )
@@ -1077,3 +1078,120 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From LiveLib"
+
+    @pytest.mark.asyncio
+    async def test_flibusta_runs_after_playwright_before_ddg(self, monkeypatch):
+        """Flibusta опрашивается после Playwright site search и до DDG."""
+
+        async def mock_none(isbn, client):
+            return None
+
+        async def mock_flibusta(isbn, client):
+            return BookRecord(title="From Flibusta", isbn=isbn)
+
+        async def mock_ddg(isbn, client):
+            return BookRecord(title="From DDG", isbn=isbn)
+
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_playwright_site_search", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_flibusta", mock_flibusta)
+        monkeypatch.setattr(lookup, "fetch_from_ddg", mock_ddg)
+
+        result = await lookup.fetch_book_by_isbn("9781234567890")
+        assert result is not None
+        assert result.title == "From Flibusta"
+
+
+# ---------------------------------------------------------------------------
+# Flibusta OPDS provider
+# ---------------------------------------------------------------------------
+
+
+class TestFetchFromFlibusta:
+    @pytest.mark.asyncio
+    async def test_disabled_via_env_returns_none_without_network(self, monkeypatch):
+        monkeypatch.delenv("FLIBUSTA_ENABLED", raising=False)
+
+        def fail(_request: httpx.Request) -> httpx.Response:
+            msg = "сеть не должна вызываться при выключенном FLIBUSTA"
+            raise AssertionError(msg)
+
+        transport = httpx.MockTransport(fail)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("9785446119547", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_happy_path_returns_book_record(self, monkeypatch):
+        monkeypatch.setenv("FLIBUSTA_ENABLED", "1")
+        feed = (FIXTURES_DIR / "flibusta_opds_found.xml").read_text()
+
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, text=feed, headers={"content-type": "application/atom+xml"})
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("9785446119547", client)
+
+        assert result is not None
+        assert "Чистый код" in result.title
+        assert result.author == "Роберт Мартин"
+        assert result.topics == "Программирование"
+        assert result.isbn == "9785446119547"
+        assert result.link.endswith("/b/512345")
+        assert len(captured) == 1
+        # ISBN должен быть в query string запроса
+        assert "9785446119547" in str(captured[0].url)
+
+    @pytest.mark.asyncio
+    async def test_empty_feed_returns_none(self, monkeypatch):
+        monkeypatch.setenv("FLIBUSTA_ENABLED", "1")
+        feed = (FIXTURES_DIR / "flibusta_opds_empty.xml").read_text()
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, text=feed))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("0000000000000", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_network_error_returns_none(self, monkeypatch):
+        monkeypatch.setenv("FLIBUSTA_ENABLED", "1")
+
+        def raise_error(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("flibusta unreachable")
+
+        transport = httpx.MockTransport(raise_error)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("9785446119547", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_invalid_xml_returns_none(self, monkeypatch):
+        monkeypatch.setenv("FLIBUSTA_ENABLED", "1")
+
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, text="<not-xml-at-all"),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("9785446119547", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_http_error_returns_none(self, monkeypatch):
+        monkeypatch.setenv("FLIBUSTA_ENABLED", "1")
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(503))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await flibusta.fetch_from_flibusta("9785446119547", client)
+
+        assert result is None

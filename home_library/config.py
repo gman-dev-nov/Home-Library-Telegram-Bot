@@ -22,6 +22,9 @@ ADMIN_TELEGRAM_USER_ID: int | None = int(_raw_admin_user_id) if _raw_admin_user_
 
 
 GOOGLE_BOOKS_URL = "https://www.googleapis.com/books/v1/volumes"
+FLIBUSTA_OPDS_BASE_URL = "https://flibusta.is"
+FLIBUSTA_OPDS_SEARCH_PATH = "/opds/search"
+FLIBUSTA_ENABLED_ENV = "FLIBUSTA_ENABLED"
 LABIRINT_SEARCH_URL = "https://www.labirint.ru/search/{isbn}/"
 LABIRINT_HEADERS = {"User-Agent": "Mozilla/5.0"}
 PITER_SEARCH_URL = "https://www.piter.com/search.json"
