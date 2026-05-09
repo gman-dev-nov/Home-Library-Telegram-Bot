@@ -22,6 +22,11 @@ ADMIN_TELEGRAM_USER_ID: int | None = int(_raw_admin_user_id) if _raw_admin_user_
 
 
 GOOGLE_BOOKS_URL = "https://www.googleapis.com/books/v1/volumes"
+RSL_RKP_BASE_URL = "https://search.rsl.ru"
+RSL_RKP_BOOTSTRAP_PATH = "/"
+RSL_RKP_AJAX_SEARCH_PATH = "/site/ajax-search?language=ru"
+RSL_RKP_RECORD_URL_TEMPLATE = "https://search.rsl.ru/ru/record/{record_id}"
+RSL_RKP_ENABLED_ENV = "RSL_RKP_ENABLED"
 LABIRINT_SEARCH_URL = "https://www.labirint.ru/search/{isbn}/"
 LABIRINT_HEADERS = {"User-Agent": "Mozilla/5.0"}
 PITER_SEARCH_URL = "https://www.piter.com/search.json"
