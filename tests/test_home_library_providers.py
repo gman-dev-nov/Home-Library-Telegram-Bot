@@ -17,8 +17,9 @@ from home_library.providers import (
     google_books,
     labirint,
     lookup,
-    playwright_site_search,
     piter,
+    playwright_site_search,
+    publisher_prefix,
     title_page,
     yandex,
 )
@@ -1077,3 +1078,134 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From LiveLib"
+
+    @pytest.mark.asyncio
+    async def test_publisher_specific_provider_runs_first(self, monkeypatch):
+        """Когда у издательства есть свой провайдер — он опрашивается первым."""
+
+        async def mock_publisher(isbn, client):
+            return BookRecord(title="From Publisher", isbn=isbn)
+
+        async def mock_other(isbn, client):
+            return BookRecord(title="From Other", isbn=isbn)
+
+        async def mock_none(isbn, client):
+            return None
+
+        # Притворяемся, что у Эксмо появился API
+        fake_publisher = publisher_prefix.Publisher(
+            name="Эксмо",
+            prefixes=("978-5-04",),
+            provider=mock_publisher,
+        )
+        monkeypatch.setattr(
+            publisher_prefix,
+            "PUBLISHERS",
+            (fake_publisher,),
+        )
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_other)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+
+        result = await lookup.fetch_book_by_isbn("9785041019120")
+
+        assert result is not None
+        assert result.title == "From Publisher"
+
+
+# ---------------------------------------------------------------------------
+# Publisher prefix routing
+# ---------------------------------------------------------------------------
+
+
+class TestPublisherPrefixRouting:
+    def test_match_publisher_finds_known_prefix(self):
+        publisher = publisher_prefix.match_publisher("9785041019120")  # Эксмо
+        assert publisher is not None
+        assert publisher.name == "Эксмо"
+
+    def test_match_publisher_handles_dashed_isbn(self):
+        publisher = publisher_prefix.match_publisher("978-5-389-07381-4")
+        assert publisher is not None
+        assert publisher.name == "Азбука-Аттикус"
+
+    def test_match_publisher_returns_none_for_unknown_prefix(self):
+        publisher = publisher_prefix.match_publisher("9780451524935")  # English ISBN
+        assert publisher is None
+
+    def test_match_publisher_returns_none_for_empty_isbn(self):
+        assert publisher_prefix.match_publisher("") is None
+
+    def test_known_publishers_cover_major_russian_houses(self):
+        """В реестре должны быть основные издательства ру-сегмента."""
+        names = {p.name for p in publisher_prefix.PUBLISHERS}
+        assert "Эксмо" in names
+        assert "АСТ" in names
+        assert "МИФ" in names
+        assert "Альпина" in names
+        assert "Азбука-Аттикус" in names
+
+    @pytest.mark.asyncio
+    async def test_provider_chain_for_isbn_prepends_publisher_provider(self):
+        """Если у издательства есть provider — он становится первым в цепочке."""
+
+        async def fake_publisher(_isbn, _client):
+            return None
+
+        async def fake_default(_isbn, _client):
+            return None
+
+        publisher = publisher_prefix.Publisher(
+            name="МИФ",
+            prefixes=("978-5-00139",),
+            provider=fake_publisher,
+        )
+        default_chain = [("Лабиринт", fake_default), ("Piter", fake_default)]
+
+        chain = publisher_prefix.provider_chain_for_isbn(
+            default_chain,
+            "9785001397847",
+            publishers=(publisher,),
+        )
+
+        assert chain[0] == ("МИФ", fake_publisher)
+        assert chain[1:] == default_chain
+        assert len(chain) == len(default_chain) + 1
+
+    @pytest.mark.asyncio
+    async def test_provider_chain_for_isbn_keeps_default_when_no_match(self):
+        async def fake_default(_isbn, _client):
+            return None
+
+        default_chain = [("Лабиринт", fake_default)]
+
+        chain = publisher_prefix.provider_chain_for_isbn(
+            default_chain,
+            "9780451524935",
+            publishers=publisher_prefix.PUBLISHERS,
+        )
+
+        assert chain == default_chain
+
+    @pytest.mark.asyncio
+    async def test_provider_chain_skips_publisher_without_provider(self):
+        """Издательство без своего provider — не меняет порядок."""
+
+        async def fake_default(_isbn, _client):
+            return None
+
+        publisher = publisher_prefix.Publisher(
+            name="Эксмо",
+            prefixes=("978-5-04",),
+            provider=None,
+        )
+        default_chain = [("Лабиринт", fake_default)]
+
+        chain = publisher_prefix.provider_chain_for_isbn(
+            default_chain,
+            "9785041019120",
+            publishers=(publisher,),
+        )
+
+        assert chain == default_chain
