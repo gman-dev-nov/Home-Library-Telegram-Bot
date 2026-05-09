@@ -10,10 +10,20 @@ from telegram import (
 from telegram.ext import ContextTypes
 
 from home_library import config
-from home_library.domain.models import EditState
+from home_library.domain.models import BookRecord, EditState
 from home_library.interfaces.telegram.formatters import format_book, get_field_label
 from home_library.interfaces.telegram.handlers import access as _access
+from home_library.interfaces.telegram.handlers import callbacks as _callbacks
 from home_library.interfaces.telegram.handlers._helpers import (
+    PENDING_BOOK_EDITING_KEY,
+    PENDING_ISBN_HINT_KEY,
+    PENDING_MANUAL_BOOK_KEY,
+    PENDING_SCAN_DRAFT_KEY,
+    SCAN_DRAFT_EDITING_KEY,
+    PendingBookEdit,
+    PendingIsbnHint,
+    PendingManualBook,
+    PendingScanDraft,
     _build_export_keyboard,
     _format_telegram_username,
     _require_message,
@@ -24,6 +34,7 @@ from home_library.interfaces.telegram.handlers._helpers import (
 from home_library.interfaces.telegram.keyboards import edit_keyboard
 from home_library.services.stats import get_library_stats
 from home_library.storage.sqlite import (
+    add_book,
     add_member,
     get_book_by_id,
     get_users,
@@ -183,12 +194,116 @@ async def remove_access_to_library_command(update: Update, _context: ContextType
     await _access._show_remove_access_command(message)
 
 
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def add_manually_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Запускает пошаговый ручной ввод книги без OCR/lookup."""
+    if not await _access._ensure_access(update):
+        return
+    message = _require_message(update)
+    user_data = _require_user_data(context)
+    logger.info("Handling /addmanually for %s", _update_context_repr(update))
+
+    if isinstance(user_data.get(PENDING_SCAN_DRAFT_KEY), PendingScanDraft):
+        await message.reply_text(
+            "Сначала закрой текущий черновик распознавания (`/cancel`), потом возвращайся к ручному добавлению.",
+        )
+        return
+    if isinstance(user_data.get(PENDING_BOOK_EDITING_KEY), PendingBookEdit):
+        await message.reply_text(
+            "Сейчас идёт редактирование preview книги. Заверши его или нажми `/cancel`.",
+        )
+        return
+
+    pending = PendingManualBook()
+    user_data[PENDING_MANUAL_BOOK_KEY] = pending
+    _, label, _required = pending.current_field()
+    await message.reply_text(f"Добавляем книгу вручную. Введи {label.lower()}:")
+
+
+def _format_manual_field_prompt(pending: PendingManualBook) -> str:
+    """Подсказка для следующего поля ручного ввода."""
+    _, label, _required = pending.current_field()
+    return f"Введи {label.lower()}:"
+
+
+async def _consume_pending_manual_book(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_text: str,
+) -> bool:
+    """Двигает PendingManualBook на следующий шаг или сохраняет книгу."""
+    user_data = _require_user_data(context)
+    pending = user_data.get(PENDING_MANUAL_BOOK_KEY)
+    if not isinstance(pending, PendingManualBook):
+        return False
+
+    message = _require_message(update)
+    raw = message_text.strip()
+    field_name, label, required = pending.current_field()
+
+    if required and not raw:
+        await message.reply_text(
+            f"{label} не может быть пустым. Попробуй ещё раз или /cancel.",
+        )
+        return True
+
+    value = "" if raw == "-" else raw
+    pending.values[field_name] = value
+    pending.next_field_index += 1
+
+    if not pending.is_complete:
+        await message.reply_text(_format_manual_field_prompt(pending))
+        return True
+
+    user_data.pop(PENDING_MANUAL_BOOK_KEY, None)
+    book = BookRecord(
+        title=pending.values.get("title", ""),
+        author=pending.values.get("author", ""),
+        publisher=pending.values.get("publisher", ""),
+        topics=pending.values.get("topics", ""),
+        isbn=pending.values.get("isbn", ""),
+    )
+    try:
+        book_id = add_book(book)
+    except Exception:
+        logger.exception("Ошибка при ручном добавлении книги title=%r", book.title)
+        await message.reply_text(
+            "Не удалось сохранить книгу в базу данных. Попробуй позже.",
+        )
+        return True
+
+    saved = get_book_by_id(book_id)
+    body = format_book(saved) if saved is not None else format_book(book)
+    await message.reply_text(
+        f"✅ Книга добавлена в каталог (#{book_id}):\n\n{body}",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+    return True
+
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:  # noqa: PLR0911
     """Отменяет активный режим редактирования."""
     if not await _access._ensure_access(update):
         return
     message = _require_message(update)
     user_data = _require_user_data(context)
+    if user_data.pop(PENDING_ISBN_HINT_KEY, None) is not None:
+        await message.reply_text("Ожидание подсказки по ISBN отменено.")
+        return
+    if user_data.pop(PENDING_MANUAL_BOOK_KEY, None) is not None:
+        await message.reply_text("Ручное добавление книги отменено.")
+        return
+    pending_scan_draft = user_data.get(PENDING_SCAN_DRAFT_KEY)
+    if isinstance(pending_scan_draft, PendingScanDraft):
+        user_data.pop(PENDING_SCAN_DRAFT_KEY, None)
+        user_data.pop(SCAN_DRAFT_EDITING_KEY, None)
+        await message.reply_text("Проверка распознанных данных отменена.")
+        return
+    pending_book_editing = user_data.get(PENDING_BOOK_EDITING_KEY)
+    if isinstance(pending_book_editing, PendingBookEdit):
+        user_data.pop(PENDING_BOOK_EDITING_KEY, None)
+        await message.reply_text("Редактирование книги перед добавлением отменено.")
+        return
     if user_data.pop("awaiting_access_username", None) is not None:
         await message.reply_text("Привязка Telegram username отменена.")
         return
@@ -290,19 +405,75 @@ async def text_search(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> No
     await do_search(update, query)
 
 
-async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Обрабатывает текстовый ввод при редактировании поля.
-
-    Если пользователь не в режиме редактирования — обрабатывает
-    текст как поисковый запрос.
-    """
-    if not await _access._ensure_access(update):
-        return
+async def _consume_pending_isbn_hint(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_text: str,
+    pending: PendingIsbnHint,
+) -> None:
+    """Обрабатывает подсказку по ISBN: валидирует ввод и делегирует в callbacks."""
     message = _require_message(update)
     user_data = _require_user_data(context)
+    user_data.pop(PENDING_ISBN_HINT_KEY, None)
+    hint = message_text.strip()
+    if not hint:
+        await message.reply_text("Пустая подсказка. Попробуй ещё раз или /cancel.")
+        return
+    await _callbacks.handle_isbn_hint(update, context, hint, pending)
+
+
+async def _consume_scan_draft_edit(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    field: str,
+    message_text: str,
+) -> bool:
+    """Передаёт ручной ввод в редактирование полей scan draft."""
+    return await _callbacks.handle_scan_draft_field_input(update, context, field, message_text)
+
+
+async def _consume_pending_book_edit(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    field: str,
+    message_text: str,
+) -> bool:
+    """Передаёт ручной ввод в редактирование preview книги перед добавлением."""
+    return await _callbacks.handle_pending_book_field_input(update, context, field, message_text)
+
+
+async def _handle_non_editing_text(  # noqa: PLR0911 — последовательная диспетчеризация по разным состояниям user_data
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_text: str,
+) -> bool:
+    """Обрабатывает текст вне режима DB-редактирования книги."""
+    message = _require_message(update)
+    user_data = _require_user_data(context)
+
+    pending_hint = user_data.get(PENDING_ISBN_HINT_KEY)
+    if isinstance(pending_hint, PendingIsbnHint):
+        await _consume_pending_isbn_hint(update, context, message_text, pending_hint)
+        return True
+
+    if await _consume_pending_manual_book(update, context, message_text):
+        return True
+
+    scan_draft_editing = user_data.get(SCAN_DRAFT_EDITING_KEY)
+    if isinstance(scan_draft_editing, str):
+        handled = await _consume_scan_draft_edit(update, context, scan_draft_editing, message_text)
+        if handled:
+            return True
+
+    pending_book_editing = user_data.get(PENDING_BOOK_EDITING_KEY)
+    if isinstance(pending_book_editing, PendingBookEdit):
+        handled = await _consume_pending_book_edit(update, context, pending_book_editing.field, message_text)
+        if handled:
+            return True
+
     awaiting_access_username = user_data.get("awaiting_access_username")
     if awaiting_access_username is True:
-        username = (message.text or "").strip()
+        username = message_text.strip()
         admin_user = update.effective_user
         if admin_user is None:
             raise RuntimeError("Telegram update не содержит effective_user для настройки доступа.")
@@ -313,13 +484,30 @@ async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         except ValueError as exc:
             await message.reply_text(f"Ошибка: {exc}")
-            return
+            return True
 
         user_data.pop("awaiting_access_username", None)
         await message.reply_text(
             f"Ожидаю первое сообщение от {_format_telegram_username(pending_link.expected_telegram_username)}.",
             reply_markup=_access._build_access_keyboard(),
         )
+        return True
+
+    return False
+
+
+async def handle_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обрабатывает текстовый ввод при редактировании поля.
+
+    Если пользователь не в режиме редактирования — обрабатывает
+    текст как поисковый запрос.
+    """
+    if not await _access._ensure_access(update):
+        return
+    message = _require_message(update)
+    user_data = _require_user_data(context)
+
+    if await _handle_non_editing_text(update, context, message.text or ""):
         return
 
     editing_value = user_data.get("editing")

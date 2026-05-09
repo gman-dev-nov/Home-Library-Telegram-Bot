@@ -57,3 +57,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["openpyxl", "openpyxl.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["playwright.*", "playwright_stealth"]
+ignore_missing_imports = true

@@ -30,6 +30,7 @@ from home_library.interfaces.telegram.handlers.callbacks import (
     handle_export_callback,
     handle_photo,
     handle_remove_access_callback,
+    handle_scan_draft_callback,
     handle_set_callback,
 )
 
@@ -37,6 +38,7 @@ from home_library.interfaces.telegram.handlers.callbacks import (
 from home_library.interfaces.telegram.handlers.commands import (
     add_access_to_library_command,
     add_library_member_command,
+    add_manually_command,
     cancel_command,
     do_search,
     export_command,
@@ -71,6 +73,7 @@ __all__ = [
     "access",
     "add_access_to_library_command",
     "add_library_member_command",
+    "add_manually_command",
     "callbacks",
     "cancel_command",
     "commands",
@@ -86,6 +89,7 @@ __all__ = [
     "handle_export_callback",
     "handle_photo",
     "handle_remove_access_callback",
+    "handle_scan_draft_callback",
     "handle_set_callback",
     "log_unhandled_error",
     "main",

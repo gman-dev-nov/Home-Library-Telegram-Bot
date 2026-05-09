@@ -200,6 +200,7 @@ async def test_post_init_registers_bot_commands() -> None:
     assert [command.command for command in recorded_commands] == [
         "start",
         "search",
+        "addmanually",
         "stats",
         "users",
         "add_library_member",
