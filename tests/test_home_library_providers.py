@@ -14,6 +14,7 @@ from PIL import Image
 from home_library.domain.models import BookRecord
 from home_library.providers import (
     _merge,
+    _score,
     _serp_parser,
     barcode,
     ddg,
@@ -1295,3 +1296,56 @@ class TestMergeBookRecords:
         assert merged is not None
         assert merged.title == "Высокий приоритет"
         assert merged.author == "A"
+
+
+# ---------------------------------------------------------------------------
+# Confidence scoring
+# ---------------------------------------------------------------------------
+
+
+_HIGH_CONFIDENCE_FLOOR = 0.85
+_SERP_CONFIDENCE_CEIL = 0.7
+_SERP_CONFIDENCE_FLOOR = 0.3
+_TITLE_ONLY_CONFIDENCE_CEIL = 0.5
+
+
+class TestScoreBookRecord:
+    def test_full_record_from_authoritative_source_scores_high(self):
+        record = BookRecord(
+            title="Чистый код",
+            author="Роберт Мартин",
+            publisher="Питер",
+            topics="Программирование",
+            isbn="9785446119547",
+            link="https://labirint.ru/books/123/",
+        )
+        score = _score.score_book_record(record, source="Лабиринт")
+        assert score >= _HIGH_CONFIDENCE_FLOOR
+
+    def test_partial_record_from_serp_scores_lower(self):
+        record = BookRecord(
+            title="Какая-то книга",
+            author="Кто-то",
+            isbn="9785446119547",
+        )
+        score = _score.score_book_record(record, source="DuckDuckGo")
+        assert score < _SERP_CONFIDENCE_CEIL
+        assert score >= _SERP_CONFIDENCE_FLOOR
+
+    def test_only_title_returns_low_score(self):
+        record = BookRecord(title="Только название", isbn="123")
+        score = _score.score_book_record(record, source="DuckDuckGo")
+        assert score < _TITLE_ONLY_CONFIDENCE_CEIL
+
+    def test_unknown_source_treated_as_serp_grade(self):
+        """Неизвестный источник = безопасный fallback к среднему уровню."""
+        record = BookRecord(
+            title="X",
+            author="A",
+            publisher="P",
+            topics="T",
+            isbn="1",
+        )
+        score_known = _score.score_book_record(record, source="Лабиринт")
+        score_unknown = _score.score_book_record(record, source="Random")
+        assert score_unknown <= score_known

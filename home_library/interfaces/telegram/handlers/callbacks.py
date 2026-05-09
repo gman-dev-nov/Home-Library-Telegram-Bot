@@ -783,6 +783,17 @@ async def _present_book_for_isbn(
 
     user_data = _require_user_data(context)
     user_data.pop(PENDING_BOOK_EDITING_KEY, None)
+
+    if book_data.confidence < config.CONFIDENCE_THRESHOLD:
+        logger.info(
+            "ISBN %s: низкий confidence %.2f → scan-draft на проверку (title=%r)",
+            isbn,
+            book_data.confidence,
+            book_data.title,
+        )
+        await _route_low_confidence_to_scan_draft(message, user_data, book_data, isbn)
+        return
+
     logger.info(
         "Подготовлена книга к добавлению: title=%r, isbn=%r, for %s",
         book_data.title,
@@ -790,6 +801,34 @@ async def _present_book_for_isbn(
         _update_context_repr(update),
     )
     await _reply_with_pending_book_preview(message, book_data.model_copy(), user_data)
+
+
+async def _route_low_confidence_to_scan_draft(
+    message: Message,
+    user_data: dict[str, object],
+    book_data: BookRecord,
+    isbn: str,
+) -> None:
+    """Создаёт scan-draft с предзаполнёнными полями и просит пользователя проверить.
+
+    Низкий confidence означает, что провайдер ответил, но у нас мало
+    оснований доверять (например, это DDG-парсинг без автора). Вместо
+    того чтобы сразу предлагать «добавить в каталог», ставим черновик
+    и даём пользователю отредактировать поля или подтвердить.
+    """
+    draft = PendingScanDraft(
+        token=_make_scan_draft_token(isbn=isbn, author=book_data.author, title=book_data.title),
+        isbn=isbn,
+        author=book_data.author,
+        title=book_data.title,
+    )
+    user_data[PENDING_SCAN_DRAFT_KEY] = draft
+    await message.reply_text(
+        "Нашёл данные, но не уверен в них. Проверь и при необходимости уточни поля:\n\n"
+        f"{format_scan_draft(draft, from_verso=False)}",
+        parse_mode="HTML",
+        reply_markup=scan_draft_keyboard(draft.token, from_verso=False),
+    )
 
 
 async def handle_add_book_callback(  # noqa: PLR0911

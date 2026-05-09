@@ -46,6 +46,7 @@ class BookRecord(SqliteRowModel):
     isbn: str = ""
     id: int | None = None
     user_data: list[UserBookDataRecord] = Field(default_factory=list)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 @dataclass(slots=True)

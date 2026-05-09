@@ -2,12 +2,17 @@
 
 import sqlite3
 
+import pytest
+from pydantic import ValidationError
+
 from home_library.domain.access_models import UserTelegramLinkRecord
 from home_library.domain.models import (
     BookRecord,
     PiterProduct,
     UserRecord,
 )
+
+CONFIDENCE_SAMPLE = 0.45
 
 LINK_TELEGRAM_USER_ID = 123
 
@@ -82,3 +87,32 @@ def test_piter_product_parses_characteristics() -> None:
         },
     )
     assert product.characteristics[0].title == "Автор"
+
+
+# ---------------------------------------------------------------------------
+# BookRecord confidence
+# ---------------------------------------------------------------------------
+
+
+def test_book_record_confidence_defaults_to_one() -> None:
+    """Без явного указания ``confidence`` считаем, что данные точные."""
+    book = BookRecord(title="Test", author="A", isbn="123")
+    assert book.confidence == 1.0
+
+
+def test_book_record_confidence_accepts_value_in_range() -> None:
+    """Confidence хранит float в диапазоне 0..1."""
+    book = BookRecord(title="Test", author="A", isbn="123", confidence=CONFIDENCE_SAMPLE)
+    assert book.confidence == CONFIDENCE_SAMPLE
+
+
+def test_book_record_confidence_rejects_value_above_one() -> None:
+    """Confidence выше 1.0 — невалидное значение."""
+    with pytest.raises(ValidationError):
+        BookRecord(title="T", confidence=1.5)
+
+
+def test_book_record_confidence_rejects_negative_value() -> None:
+    """Confidence ниже 0.0 — невалидное значение."""
+    with pytest.raises(ValidationError):
+        BookRecord(title="T", confidence=-0.1)

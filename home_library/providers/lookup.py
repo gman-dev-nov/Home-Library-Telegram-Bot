@@ -12,6 +12,7 @@ import httpx
 
 from home_library.domain.models import BookRecord
 from home_library.providers._merge import merge_book_records
+from home_library.providers._score import score_book_record
 from home_library.providers.ddg import fetch_from_ddg
 from home_library.providers.google_books import fetch_from_google_books
 from home_library.providers.labirint import fetch_from_labirint
@@ -23,6 +24,18 @@ from home_library.providers.playwright_site_search import (
 from home_library.providers.yandex import fetch_from_yandex
 
 logger = logging.getLogger(__name__)
+
+
+def _with_confidence(record: BookRecord, *, source: str) -> BookRecord:
+    """Возвращает копию ``record`` с проставленным confidence.
+
+    Если провайдер сам выставил ``confidence`` (отличный от дефолта 1.0)
+    — мы его уважаем. Иначе считаем по реестру источников.
+    """
+    if record.confidence != 1.0:
+        return record
+    score = score_book_record(record, source=source)
+    return record.model_copy(update={"confidence": score})
 
 
 async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
@@ -75,7 +88,7 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
                 continue
             if result is not None:
                 logger.info("ISBN %s найден через %s: %r", isbn, name, result.title)
-                successful.append(result)
+                successful.append(_with_confidence(result, source=name))
 
         merged = merge_book_records(successful)
         if merged is not None:
@@ -85,14 +98,14 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
         book = await fetch_from_playwright_site_search(isbn, client)
         if book:
             logger.info("ISBN %s найден через Playwright site search: %r", isbn, book.title)
-            return book
+            return _with_confidence(book, source="Playwright site search")
 
         # DuckDuckGo — менее надёжный fallback, запускаем отдельно
         logger.info("Playwright site search не нашел ISBN %s, пробую DuckDuckGo", isbn)
         book = await fetch_from_ddg(isbn, client)
         if book:
             logger.info("ISBN %s найден через DuckDuckGo: %r", isbn, book.title)
-            return book
+            return _with_confidence(book, source="DuckDuckGo")
 
     logger.info("ISBN %s не найден ни в одном из провайдеров", isbn)
     return None
