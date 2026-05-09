@@ -403,6 +403,36 @@ class TestFetchFromLabirint:
             result = await labirint.fetch_from_labirint("9785171234567", client)
         assert result is None
 
+    @pytest.mark.asyncio
+    async def test_live_snapshot_search_and_book_pages_parse_successfully(self):
+        """Регрессионный тест на снэпшоты живых страниц Лабиринта.
+
+        Снэпшоты лежат в ``tests/fixtures/labirint/`` и обновляются
+        вручную через curl. Тест ловит ситуацию, когда Лабиринт
+        меняет HTML и наш regex перестаёт находить
+        ``data-product-id`` или поле «Издательство».
+        """
+        search_html = (FIXTURES_DIR / "labirint" / "search_9785446110773.html").read_text()
+        book_html = (FIXTURES_DIR / "labirint" / "book_359435.html").read_text()
+
+        call_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return httpx.Response(200, text=search_html)
+            return httpx.Response(200, text=book_html)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await labirint.fetch_from_labirint("9785446110773", client)
+
+        assert result is not None, "snapshot должен парситься; иначе Лабиринт сломал HTML"
+        assert result.title, "title не должен быть пустым"
+        assert result.publisher, "publisher не должен быть пустым (regex по 'Издательство</div><div>')"
+        assert result.isbn == "9785446110773"
+
 
 class TestParseLabirintBookPage:
     def test_title_without_author(self):
