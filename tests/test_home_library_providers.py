@@ -2,6 +2,7 @@
 
 import builtins as _builtins
 import io
+import json
 import shutil
 from pathlib import Path
 
@@ -17,8 +18,9 @@ from home_library.providers import (
     google_books,
     labirint,
     lookup,
-    playwright_site_search,
     piter,
+    playwright_site_search,
+    rsl_rkp,
     title_page,
     yandex,
 )
@@ -1077,3 +1079,213 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From LiveLib"
+
+    @pytest.mark.asyncio
+    async def test_rsl_rkp_runs_first(self, monkeypatch):
+        """РГБ опрашивается первым в основной гонке."""
+
+        async def mock_none(isbn, client):
+            return None
+
+        async def mock_rsl(isbn, client):
+            return BookRecord(title="From RSL", isbn=isbn)
+
+        monkeypatch.setattr(lookup, "fetch_from_rsl_rkp", mock_rsl)
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+
+        result = await lookup.fetch_book_by_isbn("9785171221836")
+        assert result is not None
+        assert result.title == "From RSL"
+
+
+# ---------------------------------------------------------------------------
+# RSL/РКП provider
+# ---------------------------------------------------------------------------
+
+
+class TestRslBibParser:
+    """Парсер библиографического описания ГОСТ 7.1, как в ответе РГБ."""
+
+    def test_full_description_parses_title_author_publisher_year(self):
+        text = (
+            "Никто не заплачет : [роман : 16+] / Полина Дашкова. - Москва : "
+            "АСТ, cop. 2020. - 411, [2] с.; 22 см. - "
+            "(Полина Дашкова - лучшая среди лучших).; ISBN 978-5-17-122183-6 : 2000 экз."
+        )
+
+        parsed = rsl_rkp.parse_bibliographic_description(text)
+
+        assert parsed["title"] == "Никто не заплачет"
+        assert parsed["author"] == "Полина Дашкова"
+        assert parsed["publisher"] == "АСТ"
+        assert parsed["year"] == "2020"
+        assert parsed["series"] == "Полина Дашкова - лучшая среди лучших"
+
+    def test_multi_author_split_by_comma(self):
+        text = (
+            "Nudge. Архитектура выбора : Архитектура выбора : "
+            "как улучшить наши решения о здоровье : [16+] / "
+            "Ричард Талер, Касс Санстейн ; пер. с англ. Е. Петровой. - "
+            "Москва : Манн, Иванов и Фербер, 2017. - 240 с."
+        )
+
+        parsed = rsl_rkp.parse_bibliographic_description(text)
+
+        assert parsed["title"].startswith("Nudge")
+        assert parsed["author"] == "Ричард Талер, Касс Санстейн"
+        assert parsed["publisher"] == "Манн, Иванов и Фербер"
+        assert parsed["year"] == "2017"
+
+    def test_no_author_block_returns_empty_author(self):
+        text = "Сборник стихов. - Москва : Эксмо, 2019. - 256 с."
+
+        parsed = rsl_rkp.parse_bibliographic_description(text)
+
+        assert parsed["title"] == "Сборник стихов"
+        assert parsed["author"] == ""
+        assert parsed["publisher"] == "Эксмо"
+        assert parsed["year"] == "2019"
+
+    def test_no_year_yields_empty_year(self):
+        text = "Какая-то книга / Иван Иванов. - Москва : Альпина."
+
+        parsed = rsl_rkp.parse_bibliographic_description(text)
+
+        assert parsed["title"] == "Какая-то книга"
+        assert parsed["author"] == "Иван Иванов"
+        assert parsed["publisher"] == "Альпина"
+        assert parsed["year"] == ""
+
+    def test_strips_material_marker_and_age_rating(self):
+        text = "Эра млекопитающих [Текст] : [12+] / Стив Брусатти. - Москва : МИФ, 2024."
+
+        parsed = rsl_rkp.parse_bibliographic_description(text)
+
+        assert parsed["title"] == "Эра млекопитающих"
+        assert parsed["author"] == "Стив Брусатти"
+        assert parsed["publisher"] == "МИФ"
+        assert parsed["year"] == "2024"
+
+
+class TestRslContentParser:
+    """Извлечение карточек из поля ``content`` ответа ajax-search."""
+
+    def test_found_fixture_returns_one_card(self):
+        fixture = json.loads((FIXTURES_DIR / "rsl_search_found.json").read_text())
+
+        cards = rsl_rkp.parse_search_content(fixture["content"])
+
+        assert len(cards) == 1
+        card = cards[0]
+        assert card["record_id"] == "01010444981"
+        assert "Никто не заплачет" in card["main_info"]
+        assert "Дашкова" in card["author_info"]
+        # Тема должна попасть в topics
+        assert "Художественная" in card["topic"]
+
+    def test_not_found_fixture_returns_empty_list(self):
+        fixture = json.loads((FIXTURES_DIR / "rsl_search_notfound.json").read_text())
+
+        cards = rsl_rkp.parse_search_content(fixture["content"])
+
+        assert cards == []
+
+
+class TestFetchFromRslRkp:
+    """Интеграция fetch_from_rsl_rkp через httpx.MockTransport."""
+
+    @pytest.mark.asyncio
+    async def test_disabled_via_env_returns_none_without_network(self, monkeypatch):
+        monkeypatch.setenv("RSL_RKP_ENABLED", "0")
+
+        def fail(_request: httpx.Request) -> httpx.Response:
+            msg = "сеть не должна вызываться при выключенном RSL_RKP"
+            raise AssertionError(msg)
+
+        transport = httpx.MockTransport(fail)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await rsl_rkp.fetch_from_rsl_rkp("9785171221836", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_happy_path_returns_book_record(self, monkeypatch):
+        monkeypatch.delenv("RSL_RKP_ENABLED", raising=False)
+        fixture = json.loads((FIXTURES_DIR / "rsl_search_found.json").read_text())
+        bootstrap_html = '<html><head><meta name="csrf-token" content="TEST_CSRF"></head><body></body></html>'
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, text=bootstrap_html)
+            assert request.method == "POST"
+            assert "ajax-search" in str(request.url)
+            return httpx.Response(200, json=fixture)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await rsl_rkp.fetch_from_rsl_rkp("9785171221836", client)
+
+        assert result is not None
+        assert "Никто не заплачет" in result.title
+        assert "Дашкова" in result.author
+        assert result.publisher == "АСТ"
+        assert result.isbn == "9785171221836"
+        assert result.link.endswith("/ru/record/01010444981")
+        methods = [r.method for r in seen]
+        assert methods.count("POST") == 1, "ровно один POST к ajax-search"
+        assert methods.count("GET") >= 1, "минимум один bootstrap GET"
+        # CSRF из bootstrap должен идти в POST
+        post_req = next(r for r in seen if r.method == "POST")
+        assert post_req.headers.get("X-CSRF-Token") == "TEST_CSRF"
+        body = post_req.read().decode()
+        assert "SearchFilterForm%5Bsearch%5D=9785171221836" in body
+
+    @pytest.mark.asyncio
+    async def test_total_hits_zero_returns_none(self, monkeypatch):
+        monkeypatch.delenv("RSL_RKP_ENABLED", raising=False)
+        fixture = json.loads((FIXTURES_DIR / "rsl_search_notfound.json").read_text())
+        bootstrap_html = '<html><meta name="csrf-token" content="X"></html>'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, text=bootstrap_html)
+            return httpx.Response(200, json=fixture)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await rsl_rkp.fetch_from_rsl_rkp("9785961433234", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_network_error_returns_none(self, monkeypatch):
+        monkeypatch.delenv("RSL_RKP_ENABLED", raising=False)
+
+        def raise_error(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("boom")
+
+        transport = httpx.MockTransport(raise_error)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await rsl_rkp.fetch_from_rsl_rkp("9785171221836", client)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_missing_csrf_returns_none(self, monkeypatch):
+        monkeypatch.delenv("RSL_RKP_ENABLED", raising=False)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, text="<html><head></head><body></body></html>")
+            return httpx.Response(200, json={"TotalHits": 0, "content": ""})
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await rsl_rkp.fetch_from_rsl_rkp("9785171221836", client)
+
+        assert result is None
