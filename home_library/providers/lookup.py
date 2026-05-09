@@ -11,13 +11,14 @@ import logging
 import httpx
 
 from home_library.domain.models import BookRecord
+from home_library.providers._merge import merge_book_records
 from home_library.providers.ddg import fetch_from_ddg
 from home_library.providers.google_books import fetch_from_google_books
 from home_library.providers.labirint import fetch_from_labirint
+from home_library.providers.piter import fetch_from_piter
 from home_library.providers.playwright_site_search import (
     fetch_from_playwright_site_search,
 )
-from home_library.providers.piter import fetch_from_piter
 from home_library.providers.yandex import fetch_from_yandex
 
 logger = logging.getLogger(__name__)
@@ -62,14 +63,21 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
             return_exceptions=True,
         )
 
-        # Выбираем первый успешный по приоритету
+        # Собираем все успешные результаты в порядке приоритета и
+        # склеиваем поля. Так мы получаем «лучшее из всех» — например,
+        # ru-title от Лабиринта и тематику от Google Books.
+        successful: list[BookRecord] = []
         for (name, _provider), result in zip(primary_providers, results, strict=False):
             if isinstance(result, BaseException):
                 logger.warning("Провайдер %s вернул ошибку для ISBN %s: %s", name, isbn, result)
                 continue
             if result is not None:
                 logger.info("ISBN %s найден через %s: %r", isbn, name, result.title)
-                return result
+                successful.append(result)
+
+        merged = merge_book_records(successful)
+        if merged is not None:
+            return merged
 
         logger.info("Основные провайдеры не нашли ISBN %s, пробую Playwright site search", isbn)
         book = await fetch_from_playwright_site_search(isbn, client)
