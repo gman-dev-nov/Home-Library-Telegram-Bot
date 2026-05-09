@@ -17,8 +17,8 @@ from home_library.providers import (
     google_books,
     labirint,
     lookup,
-    playwright_site_search,
     piter,
+    playwright_site_search,
     title_page,
     yandex,
 )
@@ -592,41 +592,59 @@ class TestExtractBookFromSerp:
         assert result is None
 
 
-DDG_SEARCH_HTML = """
-<html>
-<body>
-<a class="result__a" href="https://example.com">Толстой — Война и мир</a>
-<a class="result__a" href="https://example.com">Война и мир - Ozon</a>
-</body>
-</html>
-"""
+def _stub_ddgs_text(monkeypatch, results):
+    """Заменяет ``ddg._ddgs_search`` на синхронный stub.
+
+    ``results`` может быть либо list[dict], либо callable(query) -> list[dict].
+    """
+    queries: list[str] = []
+
+    def fake_search(query: str, max_results: int):
+        queries.append(query)
+        if callable(results):
+            return results(query)
+        return results
+
+    monkeypatch.setattr(ddg, "_ddgs_search", fake_search)
+    return queries
 
 
 class TestFetchFromDdg:
     @pytest.mark.asyncio
-    async def test_success(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text=DDG_SEARCH_HTML),
+    async def test_success_extracts_title(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "Толстой — Война и мир",
+                    "body": "Великий русский роман.",
+                    "href": "https://example.com",
+                },
+                {
+                    "title": "Война и мир - Ozon",
+                    "body": "Купить книгу.",
+                    "href": "https://ozon.ru",
+                },
+            ],
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is not None
         assert result.title == "Война и мир"
 
     @pytest.mark.asyncio
-    async def test_success_with_author_from_snippet(self):
-        html = """
-        <html>
-        <body>
-        <a class="result__a" href="https://example.com">АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099</a>
-        <a class="result__snippet" href="https://example.com">Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина</a>
-        </body>
-        </html>
-        """
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text=html),
+    async def test_success_with_author_from_snippet(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "АНФ.От 0 до 5.Простые подсказки для умных родителей (0+) арт. 9785916717099",
+                    "body": "Основные Тип нехудожественная книга ISBN 9785916717099 Категория воспитание, книги для родителей Автор Катчлоу Трейси Издательство Альпина",
+                    "href": "https://example.com",
+                },
+            ],
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785916717099", client)
 
         assert result is not None
@@ -634,84 +652,72 @@ class TestFetchFromDdg:
         assert result.author == "Трейси Катчлоу"
 
     @pytest.mark.asyncio
-    async def test_http_error_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(500),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_no_results_returns_none(self, monkeypatch):
+        _stub_ddgs_text(monkeypatch, [])
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_results_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text="<html><body></body></html>"),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
-            result = await ddg.fetch_from_ddg("9785171234567", client)
-        assert result is None
+    async def test_ddgs_exception_returns_none(self, monkeypatch):
+        def raising(query: str, max_results: int):
+            msg = "ddgs blew up"
+            raise RuntimeError(msg)
 
-    @pytest.mark.asyncio
-    async def test_network_error_returns_none(self):
-        def raise_error(_request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("connection refused")
-
-        transport = httpx.MockTransport(raise_error)
-        async with httpx.AsyncClient(transport=transport) as client:
+        monkeypatch.setattr(ddg, "_ddgs_search", raising)
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg("9785171234567", client)
         assert result is None
 
 
 class TestFetchFromDdgWithContext:
     @pytest.mark.asyncio
-    async def test_query_uses_isbn_plus_hint(self):
-        seen_queries: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_queries.append(request.url.params.get("q", ""))
-            return httpx.Response(200, text=DDG_SEARCH_HTML)
-
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_query_uses_isbn_plus_hint(self, monkeypatch):
+        queries = _stub_ddgs_text(
+            monkeypatch,
+            [{"title": "Толстой — Война и мир", "body": "", "href": ""}],
+        )
+        async with httpx.AsyncClient() as client:
             await ddg.fetch_from_ddg_with_context(
                 "9785171234567",
                 "Мужские правила",
                 client,
             )
-        assert seen_queries == ["9785171234567 Мужские правила"]
+        assert queries == ["9785171234567 Мужские правила"]
 
     @pytest.mark.asyncio
-    async def test_empty_hint_falls_back_to_isbn_only(self):
-        seen_queries: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_queries.append(request.url.params.get("q", ""))
-            return httpx.Response(200, text=DDG_SEARCH_HTML)
-
-        transport = httpx.MockTransport(handler)
-        async with httpx.AsyncClient(transport=transport) as client:
-            await ddg.fetch_from_ddg_with_context("9785171234567", "   ", client)
-        assert seen_queries == ["9785171234567"]
-
-    @pytest.mark.asyncio
-    async def test_alpina_9785961449136_regression(self):
-        html = """
-        <html>
-        <body>
-        <a class="result__a" href="https://litres.ru/one">Марк Мэнсон — Мужские правила: Отношения, секс, психология</a>
-        <a class="result__snippet" href="https://litres.ru/one">Марк Мэнсон. Мужские правила: Отношения, секс, психология. ISBN 9785961449136.</a>
-        <a class="result__a" href="https://ozon.ru/two">ozon.ru: Мужские правила: Отношения, секс, психология...</a>
-        <a class="result__snippet" href="https://ozon.ru/two">Автор Мэнсон Марк Издательство Альпина Паблишер ISBN 9785961449136</a>
-        <a class="result__a" href="https://chitai-gorod.ru/three">Мужские правила: Отношения, секс, психология - Читай-город</a>
-        <a class="result__a" href="https://alpina.ru/four">Мужские правила: Отношения, секс, психология — Альпина Паблишер</a>
-        <a class="result__a" href="https://book24.ru/five">Мужские правила: Отношения, секс, психология | Book24</a>
-        </body>
-        </html>
-        """
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, text=html),
+    async def test_empty_hint_falls_back_to_isbn_only(self, monkeypatch):
+        queries = _stub_ddgs_text(
+            monkeypatch,
+            [{"title": "Толстой — Война и мир", "body": "", "href": ""}],
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
+            await ddg.fetch_from_ddg_with_context("9785171234567", "   ", client)
+        assert queries == ["9785171234567"]
+
+    @pytest.mark.asyncio
+    async def test_alpina_9785961449136_regression(self, monkeypatch):
+        _stub_ddgs_text(
+            monkeypatch,
+            [
+                {
+                    "title": "Марк Мэнсон — Мужские правила: Отношения, секс, психология",
+                    "body": "Марк Мэнсон. Мужские правила: Отношения, секс, психология. ISBN 9785961449136.",
+                    "href": "https://litres.ru/one",
+                },
+                {
+                    "title": "ozon.ru: Мужские правила: Отношения, секс, психология...",
+                    "body": "Автор Мэнсон Марк Издательство Альпина Паблишер ISBN 9785961449136",
+                    "href": "https://ozon.ru/two",
+                },
+                {
+                    "title": "Мужские правила: Отношения, секс, психология - Читай-город",
+                    "body": "",
+                    "href": "https://chitai-gorod.ru/three",
+                },
+            ],
+        )
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg_with_context(
                 "9785961449136",
                 "Мужские правила",
@@ -723,11 +729,13 @@ class TestFetchFromDdgWithContext:
         assert result.isbn == "9785961449136"
 
     @pytest.mark.asyncio
-    async def test_http_error_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(500),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_ddgs_exception_returns_none(self, monkeypatch):
+        def raising(query: str, max_results: int):
+            msg = "ddgs blew up"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(ddg, "_ddgs_search", raising)
+        async with httpx.AsyncClient() as client:
             result = await ddg.fetch_from_ddg_with_context(
                 "9785171234567",
                 "hint",
