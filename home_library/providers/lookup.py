@@ -11,6 +11,7 @@ import logging
 import httpx
 
 from home_library.domain.models import BookRecord
+from home_library.providers import publisher_prefix
 from home_library.providers._merge import merge_book_records
 from home_library.providers._score import score_book_record
 from home_library.providers.ddg import fetch_from_ddg
@@ -65,8 +66,9 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
     # РГБ — национальный депозитарий, для префикса 978-5-… покрывает
     # больше, чем любой одиночный коммерческий каталог. Яндекс подключён
     # опционально через env YANDEX_ENABLED=1 — без флага провайдер
-    # мгновенно возвращает None и не замедляет гонку.
-    primary_providers = [
+    # мгновенно возвращает None и не замедляет гонку. При известном
+    # префиксе ISBN провайдер издательства идёт первым.
+    default_chain: list[publisher_prefix.NamedProvider] = [
         ("РГБ", fetch_from_rsl_rkp),
         ("Лабиринт", fetch_from_labirint),
         ("Piter", fetch_from_piter),
@@ -74,6 +76,7 @@ async def fetch_book_by_isbn(isbn: str) -> BookRecord | None:
         ("Open Library", fetch_from_open_library),
         ("Яндекс", fetch_from_yandex),
     ]
+    primary_providers = publisher_prefix.provider_chain_for_isbn(default_chain, isbn)
 
     async with httpx.AsyncClient(timeout=10) as client:
         # Запускаем основные провайдеры параллельно
