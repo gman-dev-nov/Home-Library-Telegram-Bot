@@ -9,6 +9,7 @@ users.db
 *.log
 stdout.txt
 stderr.txt
+.bot.pid
 .coverage
 coverage.xml
 htmlcov/
