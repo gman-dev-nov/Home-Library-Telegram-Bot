@@ -3,9 +3,11 @@
 import builtins as _builtins
 import io
 import shutil
+import threading as _threading
 from pathlib import Path
 
 import httpx
+import isbnlib as _isbnlib
 import pytest
 from PIL import Image
 
@@ -17,8 +19,9 @@ from home_library.providers import (
     google_books,
     labirint,
     lookup,
-    playwright_site_search,
+    open_library,
     piter,
+    playwright_site_search,
     title_page,
     yandex,
 )
@@ -217,60 +220,78 @@ class TestTitlePageParsing:
 
 
 class TestFetchFromGoogleBooks:
+    """Google Books через ``isbnlib.meta(isbn, 'goob')``."""
+
     @pytest.mark.asyncio
-    async def test_success(self):
-        response_json = {
-            "totalItems": 1,
-            "items": [
-                {
-                    "volumeInfo": {
-                        "title": "Тестовая книга",
-                        "authors": ["Автор Один", "Автор Два"],
-                        "publisher": "Издательство",
-                        "categories": ["Психология"],
-                        "infoLink": "https://books.google.com/123",
-                    },
-                },
-            ],
-        }
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, json=response_json),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_success(self, monkeypatch):
+        seen: list[tuple[str, str]] = []
+
+        def fake_meta(isbn: str, service: str = "goob"):
+            seen.append((isbn, service))
+            return {
+                "Title": "Тестовая книга",
+                "Authors": ["Автор Один", "Автор Два"],
+                "Publisher": "Издательство",
+                "Year": "2020",
+                "Language": "ru",
+                "ISBN-13": isbn,
+            }
+
+        monkeypatch.setattr("isbnlib.meta", fake_meta)
+        async with httpx.AsyncClient() as client:
             result = await google_books.fetch_from_google_books("9781234567890", client)
+
         assert result is not None
+        assert result.title == "Тестовая книга"
         assert result.author == "Автор Один, Автор Два"
         assert result.publisher == "Издательство"
-        assert result.topics == "Психология"
+        assert result.isbn == "9781234567890"
+        assert seen == [("9781234567890", "goob")]
 
     @pytest.mark.asyncio
-    async def test_http_error_returns_none(self):
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(500),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_empty_dict_returns_none(self, monkeypatch):
+        monkeypatch.setattr("isbnlib.meta", lambda _isbn, _service="goob": {})
+        async with httpx.AsyncClient() as client:
             result = await google_books.fetch_from_google_books("9781234567890", client)
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_empty_items_returns_none(self):
-        response_json = {"totalItems": 0, "items": []}
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, json=response_json),
+    async def test_no_title_returns_none(self, monkeypatch):
+        monkeypatch.setattr(
+            "isbnlib.meta",
+            lambda _isbn, _service="goob": {"Authors": ["X"], "Publisher": "Y"},
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx.AsyncClient() as client:
             result = await google_books.fetch_from_google_books("9781234567890", client)
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_items_key_returns_none(self):
-        response_json = {"totalItems": 0}
-        transport = httpx.MockTransport(
-            lambda req: httpx.Response(200, json=response_json),
-        )
-        async with httpx.AsyncClient(transport=transport) as client:
+    async def test_isbnlib_exception_returns_none(self, monkeypatch):
+        def raising(_isbn: str, _service: str = "goob"):
+            msg = "no metadata"
+            raise _isbnlib.NotValidISBNError(msg)
+
+        monkeypatch.setattr("isbnlib.meta", raising)
+        async with httpx.AsyncClient() as client:
             result = await google_books.fetch_from_google_books("9781234567890", client)
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_runs_in_thread_not_blocking_loop(self, monkeypatch):
+        """Синхронный isbnlib.meta должен идти через asyncio.to_thread."""
+        main_thread_id = _threading.get_ident()
+        meta_thread_id: list[int] = []
+
+        def fake_meta(isbn: str, _service: str = "goob"):
+            meta_thread_id.append(_threading.get_ident())
+            return {"Title": "T", "Authors": ["A"], "Publisher": "P", "ISBN-13": isbn}
+
+        monkeypatch.setattr("isbnlib.meta", fake_meta)
+        async with httpx.AsyncClient() as client:
+            await google_books.fetch_from_google_books("9781234567890", client)
+
+        assert meta_thread_id, "isbnlib.meta должен быть вызван"
+        assert meta_thread_id[0] != main_thread_id, "isbnlib.meta не должен идти в главном потоке"
 
 
 # ---------------------------------------------------------------------------
@@ -1077,3 +1098,73 @@ class TestFetchBookByIsbn:
         result = await lookup.fetch_book_by_isbn("9781234567890")
         assert result is not None
         assert result.title == "From LiveLib"
+
+    @pytest.mark.asyncio
+    async def test_open_library_runs_after_google_books(self, monkeypatch):
+        """Open Library опрашивается, когда Google Books пуст."""
+
+        async def mock_none(isbn, client):
+            return None
+
+        async def mock_open_library(isbn, client):
+            return BookRecord(title="From Open Library", isbn=isbn)
+
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_none)
+        monkeypatch.setattr(lookup, "fetch_from_open_library", mock_open_library)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_none)
+
+        result = await lookup.fetch_book_by_isbn("9780451524935")
+        assert result is not None
+        assert result.title == "From Open Library"
+
+
+# ---------------------------------------------------------------------------
+# Open Library (через isbnlib service "openl")
+# ---------------------------------------------------------------------------
+
+
+class TestFetchFromOpenLibrary:
+    @pytest.mark.asyncio
+    async def test_success(self, monkeypatch):
+        seen: list[tuple[str, str]] = []
+
+        def fake_meta(isbn: str, service: str = "openl"):
+            seen.append((isbn, service))
+            return {
+                "Title": "1984",
+                "Authors": ["George Orwell"],
+                "Publisher": "Signet Classic",
+                "Year": "1950",
+                "Language": "en",
+                "ISBN-13": isbn,
+            }
+
+        monkeypatch.setattr("isbnlib.meta", fake_meta)
+        async with httpx.AsyncClient() as client:
+            result = await open_library.fetch_from_open_library("9780451524935", client)
+
+        assert result is not None
+        assert result.title == "1984"
+        assert result.author == "George Orwell"
+        assert result.publisher == "Signet Classic"
+        assert seen == [("9780451524935", "openl")]
+
+    @pytest.mark.asyncio
+    async def test_empty_dict_returns_none(self, monkeypatch):
+        monkeypatch.setattr("isbnlib.meta", lambda _isbn, _service="openl": {})
+        async with httpx.AsyncClient() as client:
+            result = await open_library.fetch_from_open_library("9780451524935", client)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_isbnlib_exception_returns_none(self, monkeypatch):
+        def raising(_isbn: str, _service: str = "openl"):
+            msg = "no metadata"
+            raise _isbnlib.NotValidISBNError(msg)
+
+        monkeypatch.setattr("isbnlib.meta", raising)
+        async with httpx.AsyncClient() as client:
+            result = await open_library.fetch_from_open_library("9780451524935", client)
+        assert result is None

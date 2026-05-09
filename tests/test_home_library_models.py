@@ -5,7 +5,6 @@ import sqlite3
 from home_library.domain.access_models import UserTelegramLinkRecord
 from home_library.domain.models import (
     BookRecord,
-    GoogleBooksResponse,
     PiterProduct,
     UserRecord,
 )
@@ -71,18 +70,6 @@ def test_book_record_model_validate_keeps_defaults_for_missing_fields() -> None:
     assert book.isbn == "9780132350884"
     assert book.location == ""
     assert book.user_data == []
-
-
-def test_google_books_response_aliases() -> None:
-    """Checks alias parsing for Google Books model."""
-    response = GoogleBooksResponse.model_validate(
-        {
-            "totalItems": 1,
-            "items": [{"volumeInfo": {"title": "Книга", "infoLink": "https://x"}}],
-        },
-    )
-    assert response.total_items == 1
-    assert response.items[0].volume_info.info_link == "https://x"
 
 
 def test_piter_product_parses_characteristics() -> None:

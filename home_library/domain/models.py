@@ -57,35 +57,6 @@ class EditState:
     user_id: int | None = None
 
 
-class GoogleBooksVolumeInfo(BaseModel):
-    """Нормализованная часть ответа Google Books с данными книги."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    title: str = ""
-    authors: list[str] = Field(default_factory=list)
-    publisher: str = ""
-    categories: list[str] = Field(default_factory=list)
-    info_link: str = Field(default="", alias="infoLink")
-
-
-class GoogleBooksItem(BaseModel):
-    """Один элемент ответа Google Books."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    volume_info: GoogleBooksVolumeInfo = Field(alias="volumeInfo")
-
-
-class GoogleBooksResponse(BaseModel):
-    """Ответ Google Books API."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    total_items: int = Field(default=0, alias="totalItems")
-    items: list[GoogleBooksItem] = []
-
-
 class PiterCharacteristic(BaseModel):
     """Характеристика книги из ответа Piter."""
 
