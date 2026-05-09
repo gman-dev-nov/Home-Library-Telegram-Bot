@@ -22,7 +22,7 @@
 - Бот сам создает `library.db` и `users.db`, если файлов нет.
 - `python init_db.py` всегда пересоздает только `library.db` из текущего `example_library.xlsx`.
 - `LIBRARY_BOT_TOKEN` можно задавать через переменную окружения или через `.env` в корне проекта.
-- Поиск книги по ISBN идет по цепочке `Labirint -> Piter -> Google Books -> Yandex (опциональный) -> DuckDuckGo`.
+- Поиск книги по ISBN идет по цепочке `Labirint -> Piter -> Google Books -> Open Library -> Yandex (опциональный) -> DuckDuckGo`. Google Books и Open Library работают через `isbnlib.meta(isbn, "goob"/"openl")` (синхронный API оборачивается в `asyncio.to_thread`); собственный самописный клиент Google Books удалён вместе с Pydantic-моделями `GoogleBooksResponse/Item/VolumeInfo`.
 - Фото-кейс теперь двухшаговый: после первого фото бот не ищет сразу, а показывает `PendingScanDraft` с полями `isbn`, `author`, `title`; пользователь может поправить их вручную или прислать фото оборота титульного листа.
 - OCR оборота титульного листа вынесен в `home_library/providers/title_page.py`: используется `Pillow` для препроцессинга и системный `tesseract` (`rus+eng`) для распознавания текста; дальше срабатывают простые эвристики для `ISBN`, автора и названия.
 - Yandex-провайдер активируется только при `YANDEX_ENABLED=1` и установленных `playwright`+`playwright-stealth` (нужен `playwright install chromium`), иначе тихо возвращает `None`.

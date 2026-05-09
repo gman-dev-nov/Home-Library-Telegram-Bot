@@ -1,81 +1,83 @@
 """Google Books provider adapter.
 
-Ищет книгу через открытый Google Books API по ISBN.
+Использует библиотеку ``isbnlib`` (service ``goob``) — это снимает
+обязательство тащить и поддерживать собственного клиента Google Books,
+а также даёт бесплатно доступ к плагинам ``isbnlib`` (BnF, LoC, DnB
+и др.) при их установке.
+
+``client: httpx.AsyncClient`` оставлен в сигнатуре ради совместимости
+с другими провайдерами; isbnlib управляет HTTP сам, поэтому параметр
+не используется. Синхронный ``isbnlib.meta`` оборачивается в
+``asyncio.to_thread``, чтобы не блокировать event loop.
 """
 
+import asyncio
 import logging
-from http import HTTPStatus
+from typing import TYPE_CHECKING
 
-import httpx
+import isbnlib
 
-from home_library import config
-from home_library.domain.models import BookRecord, GoogleBooksResponse
+from home_library.domain.models import BookRecord
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
+
+ISBNLIB_SERVICE = "goob"
+
+
+def _meta_blocking(isbn: str) -> dict[str, object] | None:
+    """Синхронная обёртка над ``isbnlib.meta`` — для ``asyncio.to_thread``."""
+    try:
+        result = isbnlib.meta(isbn, ISBNLIB_SERVICE)
+    except (isbnlib.NotValidISBNError, isbnlib.NotRecognizedServiceError) as exc:
+        logger.warning("Google Books (isbnlib): %s — %s", type(exc).__name__, exc)
+        return None
+    except Exception as exc:  # noqa: BLE001 — isbnlib бросает разные plugin-ошибки
+        logger.warning("Google Books (isbnlib): неожиданная ошибка: %s — %s", type(exc).__name__, exc)
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _build_record(isbn: str, meta: dict[str, object]) -> BookRecord | None:
+    """Превращает словарь от ``isbnlib`` в ``BookRecord``."""
+    title = str(meta.get("Title") or "").strip()
+    if not title:
+        return None
+    raw_authors = meta.get("Authors") or []
+    if isinstance(raw_authors, str):
+        authors_list = [raw_authors]
+    elif isinstance(raw_authors, (list, tuple)):
+        authors_list = [str(a).strip() for a in raw_authors]
+    else:
+        authors_list = []
+    return BookRecord(
+        title=title,
+        author=", ".join(a for a in authors_list if a),
+        publisher=str(meta.get("Publisher") or "").strip(),
+        isbn=str(meta.get("ISBN-13") or isbn).strip(),
+    )
 
 
 async def fetch_from_google_books(
     isbn: str,
-    client: httpx.AsyncClient,
+    client: "httpx.AsyncClient",
 ) -> BookRecord | None:
-    """Ищет книгу по ISBN через Google Books API.
-
-    Использует эндпоинт ``volumes`` с параметром ``q=isbn:<isbn>``.
-    Из первого результата извлекает title, authors, publisher,
-    categories и infoLink.
+    """Ищет книгу по ISBN через ``isbnlib.meta(isbn, 'goob')``.
 
     Args:
         isbn: ISBN-код книги.
-        client: Async HTTP-клиент (httpx).
+        client: Async HTTP-клиент. Не используется — isbnlib сам
+            управляет HTTP-запросами; параметр оставлен ради
+            совместимости с остальными провайдерами.
 
     Returns:
-        ``BookRecord`` или ``None``, если Google не нашёл книгу.
-
-    Example::
-
-        >>> async with httpx.AsyncClient() as client:
-        ...     book = await fetch_from_google_books("9780451524935", client)
-        ...     if book:
-        ...         print(book.title)  # "1984"
+        ``BookRecord`` или ``None``, если Google не нашёл книгу либо
+        isbnlib бросил исключение.
     """
-    try:
-        resp = await client.get(config.GOOGLE_BOOKS_URL, params={"q": f"isbn:{isbn}"})
-        if resp.status_code != HTTPStatus.OK:
-            logger.warning(
-                "Google Books API вернул HTTP %s для ISBN %s",
-                resp.status_code,
-                isbn,
-            )
-            return None
-
-        data = GoogleBooksResponse.model_validate(resp.json())
-        if data.total_items == 0 or not data.items:
-            return None
-
-        # Берём первый результат
-        info = data.items[0].volume_info
-        return BookRecord(
-            title=info.title,
-            author=", ".join(info.authors),
-            publisher=info.publisher,
-            topics=", ".join(info.categories),
-            link=info.info_link,
-            isbn=isbn,
-        )
-
-    except httpx.HTTPError as exc:
-        logger.warning(
-            "Google Books: сетевая ошибка при поиске ISBN %s: %s — %s",
-            isbn,
-            type(exc).__name__,
-            exc,
-        )
+    del client  # not used
+    meta = await asyncio.to_thread(_meta_blocking, isbn)
+    if not meta:
         return None
-    except (KeyError, TypeError, ValueError) as exc:
-        logger.warning(
-            "Google Books: ошибка парсинга для ISBN %s: %s — %s",
-            isbn,
-            type(exc).__name__,
-            exc,
-        )
-        return None
+    return _build_record(isbn, meta)

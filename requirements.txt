@@ -7,3 +7,4 @@ pydantic==2.13.2
 PyYAML==6.0.3
 python-dotenv==1.2.2
 ddgs>=9.14
+isbnlib>=3.10
