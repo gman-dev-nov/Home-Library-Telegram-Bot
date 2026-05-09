@@ -13,6 +13,7 @@ from PIL import Image
 
 from home_library.domain.models import BookRecord
 from home_library.providers import (
+    _merge,
     _serp_parser,
     barcode,
     ddg,
@@ -1176,3 +1177,121 @@ class TestFetchFromOpenLibrary:
         async with httpx.AsyncClient() as client:
             result = await open_library.fetch_from_open_library("9780451524935", client)
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_book_by_isbn_merges_parallel_results(self, monkeypatch):
+        """fetch_book_by_isbn ждёт всех провайдеров и склеивает поля."""
+
+        async def mock_labirint(isbn, _client):
+            return BookRecord(
+                title="Чистый код",
+                author="Роберт Мартин",
+                publisher="",
+                isbn=isbn,
+                link="https://labirint.ru/books/123/",
+            )
+
+        async def mock_piter(_isbn, _client):
+            return None
+
+        async def mock_google_books(isbn, _client):
+            return BookRecord(
+                title="Clean Code (en)",
+                author="Robert Martin",
+                publisher="Prentice Hall",
+                topics="Software",
+                isbn=isbn,
+            )
+
+        async def mock_yandex(_isbn, _client):
+            return None
+
+        monkeypatch.setattr(lookup, "fetch_from_labirint", mock_labirint)
+        monkeypatch.setattr(lookup, "fetch_from_piter", mock_piter)
+        monkeypatch.setattr(lookup, "fetch_from_google_books", mock_google_books)
+        monkeypatch.setattr(lookup, "fetch_from_yandex", mock_yandex)
+
+        result = await lookup.fetch_book_by_isbn("9785446119547")
+
+        assert result is not None
+        # title и author от Labirint (выше приоритет)
+        assert result.title == "Чистый код"
+        assert result.author == "Роберт Мартин"
+        # publisher и topics — от Google Books, потому что у Лабиринта пусто
+        assert result.publisher == "Prentice Hall"
+        assert result.topics == "Software"
+        # link от Лабиринта (там не пустой)
+        assert result.link == "https://labirint.ru/books/123/"
+
+
+# ---------------------------------------------------------------------------
+# Merge book records
+# ---------------------------------------------------------------------------
+
+
+class TestMergeBookRecords:
+    def test_empty_list_returns_none(self):
+        assert _merge.merge_book_records([]) is None
+
+    def test_single_record_returned_as_is(self):
+        record = BookRecord(title="Only", author="A", isbn="1")
+        result = _merge.merge_book_records([record])
+        assert result == record
+
+    def test_takes_first_non_empty_field_in_priority_order(self):
+        higher = BookRecord(
+            title="Чистый код",
+            author="Роберт Мартин",
+            publisher="",
+            topics="",
+            isbn="1",
+        )
+        lower = BookRecord(
+            title="Clean Code (en)",
+            author="Robert Martin",
+            publisher="Prentice Hall",
+            topics="Software",
+            isbn="1",
+            link="https://gb.example/1",
+        )
+
+        merged = _merge.merge_book_records([higher, lower])
+
+        assert merged is not None
+        assert merged.title == "Чистый код"
+        assert merged.author == "Роберт Мартин"
+        assert merged.publisher == "Prentice Hall"
+        assert merged.topics == "Software"
+        assert merged.link == "https://gb.example/1"
+        assert merged.isbn == "1"
+
+    def test_preserves_livelib_url_from_lower_priority_when_higher_has_none(self):
+        higher = BookRecord(title="X", author="A", isbn="1")
+        lower = BookRecord(
+            title="X",
+            author="A",
+            isbn="1",
+            livelib_url="https://livelib.ru/book/123",
+        )
+
+        merged = _merge.merge_book_records([higher, lower])
+
+        assert merged is not None
+        assert merged.livelib_url == "https://livelib.ru/book/123"
+
+    def test_filters_out_none_records(self):
+        first = BookRecord(title="From Provider", author="A", isbn="1")
+
+        merged = _merge.merge_book_records([None, first, None])
+
+        assert merged == first
+
+    def test_higher_priority_field_wins_over_lower_even_if_both_present(self):
+        higher = BookRecord(title="Высокий приоритет", author="A", isbn="1")
+        lower = BookRecord(title="Низкий приоритет", author="B", isbn="1")
+
+        merged = _merge.merge_book_records([higher, lower])
+
+        assert merged is not None
+        assert merged.title == "Высокий приоритет"
+        assert merged.author == "A"
