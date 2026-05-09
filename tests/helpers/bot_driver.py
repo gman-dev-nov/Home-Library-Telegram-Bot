@@ -66,6 +66,7 @@ class BotDriver:
             "add_library_member": handlers.add_library_member_command,
             "add_access_to_library": handlers.add_access_to_library_command,
             "remove_access_to_library": handlers.remove_access_to_library_command,
+            "addmanually": handlers.add_manually_command,
             "search": handlers.search_command,
             "export": handlers.export_command,
             "cancel": handlers.cancel_command,

@@ -100,6 +100,7 @@ def main() -> None:
     app.add_handler(CommandHandler("add_access_to_library", _commands.add_access_to_library_command))
     app.add_handler(CommandHandler("remove_access_to_library", _commands.remove_access_to_library_command))
     app.add_handler(CommandHandler("search", _commands.search_command))
+    app.add_handler(CommandHandler("addmanually", _commands.add_manually_command))
     app.add_handler(CommandHandler("export", _commands.export_command))
     app.add_handler(CommandHandler("cancel", _commands.cancel_command))
 

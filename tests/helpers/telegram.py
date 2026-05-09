@@ -106,4 +106,7 @@ def make_context(
 ) -> SimpleNamespace:
     """Строит минимальный Telegram context для тестов."""
 
-    return SimpleNamespace(args=args or [], user_data=user_data or {})
+    return SimpleNamespace(
+        args=args if args is not None else [],
+        user_data=user_data if user_data is not None else {},
+    )

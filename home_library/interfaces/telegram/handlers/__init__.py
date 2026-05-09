@@ -38,6 +38,7 @@ from home_library.interfaces.telegram.handlers.callbacks import (
 from home_library.interfaces.telegram.handlers.commands import (
     add_access_to_library_command,
     add_library_member_command,
+    add_manually_command,
     cancel_command,
     do_search,
     export_command,
@@ -72,6 +73,7 @@ __all__ = [
     "access",
     "add_access_to_library_command",
     "add_library_member_command",
+    "add_manually_command",
     "callbacks",
     "cancel_command",
     "commands",
