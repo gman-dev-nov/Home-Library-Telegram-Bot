@@ -876,3 +876,66 @@ async def test_non_admin_cannot_add_library_member_or_export(test_db, monkeypatc
 
     await stranger.command("export", "json")
     assert stranger.last_reply_text() == "Извини, у тебя нет доступа к этому боту."
+
+
+# ---------------------------------------------------------------------------
+# Low-confidence routing → scan-draft
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_lookup_routes_to_scan_draft(test_db, monkeypatch) -> None:
+    """Если провайдер вернул низкий confidence — бот не показывает preview, а просит подтверждение."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str):
+        return BookRecord(
+            title="Подозрительный заголовок",
+            author="",
+            isbn="9785999999999",
+            confidence=0.3,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(confirm_callback)
+
+    last = driver.last_message
+    assert last is not None
+    text_chain = " ".join(str(r["text"]) for r in last.replies)
+    assert "Найдена книга" not in text_chain, (
+        f"low-confidence результат не должен показываться как pending preview; replies: {text_chain[:300]}"
+    )
+    assert "проверь" in text_chain.lower() or "уточни" in text_chain.lower(), (
+        f"ожидаем приглашение пользователю проверить данные: {text_chain[:300]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_high_confidence_lookup_shows_pending_preview(test_db, monkeypatch) -> None:
+    """При confidence >= порога поведение прежнее — preview книги."""
+
+    async def fake_fetch_book_by_isbn(_isbn: str):
+        return BookRecord(
+            title="Чистая архитектура",
+            author="Роберт Мартин",
+            publisher="Питер",
+            isbn="9785999999999",
+            confidence=0.92,
+        )
+
+    monkeypatch.setattr(handlers.callbacks, "decode_barcode", lambda _image_bytes: "9785999999999")
+    monkeypatch.setattr(handlers.callbacks, "fetch_book_by_isbn", fake_fetch_book_by_isbn)
+    driver = BotDriver()
+
+    await driver.send_photo()
+    confirm_callback = driver.reply()["kwargs"]["reply_markup"].inline_keyboard[4][0].callback_data
+    await driver.click(confirm_callback)
+
+    last = driver.last_message
+    assert last is not None
+    text_chain = " ".join(str(r["text"]) for r in last.replies)
+    assert "Найдена книга" in text_chain or "Добавить в каталог" in text_chain
