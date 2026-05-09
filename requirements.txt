@@ -9,3 +9,7 @@ python-dotenv==1.2.2
 ddgs>=9.14
 isbnlib>=3.10
 defusedxml==0.7.1
+# isbnlib читает entry points через pkg_resources, который setuptools 81+
+# выпилил. Пока isbnlib не мигрировал на importlib.metadata, держим
+# setuptools<81. См. https://github.com/xlcnd/isbnlib/issues
+setuptools<81

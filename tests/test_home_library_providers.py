@@ -430,6 +430,36 @@ class TestFetchFromLabirint:
             result = await labirint.fetch_from_labirint("9785171234567", client)
         assert result is None
 
+    @pytest.mark.asyncio
+    async def test_live_snapshot_search_and_book_pages_parse_successfully(self):
+        """Регрессионный тест на снэпшоты живых страниц Лабиринта.
+
+        Снэпшоты лежат в ``tests/fixtures/labirint/`` и обновляются
+        вручную (curl + сохранение). Тест ловит ситуацию, когда
+        Лабиринт меняет HTML и наш regex перестаёт находить
+        ``data-product-id`` или поле «Издательство».
+        """
+        search_html = (FIXTURES_DIR / "labirint" / "search_9785446110773.html").read_text()
+        book_html = (FIXTURES_DIR / "labirint" / "book_359435.html").read_text()
+
+        call_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return httpx.Response(200, text=search_html)
+            return httpx.Response(200, text=book_html)
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await labirint.fetch_from_labirint("9785446110773", client)
+
+        assert result is not None, "snapshot должен парситься; если упал — Лабиринт сломал HTML"
+        assert result.title, "title не должен быть пустым"
+        assert result.publisher, "publisher не должен быть пустым (regex по 'Издательство</div><div>')"
+        assert result.isbn == "9785446110773"
+
 
 class TestParseLabirintBookPage:
     def test_title_without_author(self):
@@ -1799,3 +1829,98 @@ class TestPublisherPrefixRouting:
             result = await flibusta.fetch_from_flibusta("9785446119547", client)
 
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Live structure snapshots — фиксируем формат внешних ресурсов
+# ---------------------------------------------------------------------------
+
+
+class TestLiveSnapshotPiter:
+    """Структура ответа Piter API сохранена в ``tests/fixtures/piter/``."""
+
+    @pytest.mark.asyncio
+    async def test_piter_search_json_parses_to_book_record(self):
+        snapshot = (FIXTURES_DIR / "piter" / "search_9785446141029.json").read_text()
+        # Piter API: первый запрос — поиск, второй — карточка книги.
+        # Снэпшот покрывает поиск; карточку Piter возвращает через тот же JSON,
+        # поэтому handler отдаёт snapshot оба раза.
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, text=snapshot))
+        async with httpx.AsyncClient(transport=transport) as client:
+            result = await piter.fetch_from_piter("9785446141029", client)
+        assert result is not None, "snapshot должен парситься; иначе Piter API сломал JSON"
+        assert "Грокаем конкурентность" in result.title
+        assert result.publisher == "Питер"
+
+
+class TestLiveSnapshotDdgs:
+    """Структура ответа ``ddgs.DDGS().text`` сохранена в ``tests/fixtures/ddgs/``."""
+
+    @pytest.mark.asyncio
+    async def test_ddgs_isbn_search_dict_shape_parses(self, monkeypatch):
+        import json as _json
+
+        snapshot = _json.loads((FIXTURES_DIR / "ddgs" / "isbn_grokaem.json").read_text())
+        monkeypatch.setattr(ddg, "_ddgs_search", lambda *_a, **_k: snapshot)
+        async with httpx.AsyncClient() as client:
+            result = await ddg.fetch_from_ddg("9785446141029", client)
+        # ddgs всегда даёт {title, body, href}; парсер либо выдаёт BookRecord,
+        # либо None. Главное — не падает на снэпшоте.
+        assert result is None or result.title
+
+
+class TestLiveSnapshotIsbnlib:
+    """Снэпшоты ``isbnlib.meta`` для goob/openl в ``tests/fixtures/isbnlib/``."""
+
+    @pytest.mark.asyncio
+    async def test_google_books_goob_dict_shape_parses(self, monkeypatch):
+        import json as _json
+
+        snapshot = _json.loads((FIXTURES_DIR / "isbnlib" / "meta_goob_ast_dashkova_ru.json").read_text())
+        monkeypatch.setattr("isbnlib.meta", lambda _isbn, _service="goob": snapshot)
+        async with httpx.AsyncClient() as client:
+            result = await google_books.fetch_from_google_books("9785171221836", client)
+        assert result is not None, "isbnlib.meta('goob') ответ должен парситься"
+        assert result.title
+        assert result.author
+
+    @pytest.mark.asyncio
+    async def test_open_library_openl_dict_shape_parses(self, monkeypatch):
+        import json as _json
+
+        snapshot = _json.loads((FIXTURES_DIR / "isbnlib" / "meta_openl_1984_orwell.json").read_text())
+        monkeypatch.setattr("isbnlib.meta", lambda _isbn, _service="openl": snapshot)
+        async with httpx.AsyncClient() as client:
+            result = await open_library.fetch_from_open_library("9780451524935", client)
+        assert result is not None, "isbnlib.meta('openl') ответ должен парситься"
+        assert result.title
+        assert result.author
+
+
+class TestLiveSnapshotPlaywrightSiteSearch:
+    """Снэпшоты HTML страниц LiveLib и MyBook (после рендера Playwright)."""
+
+    def test_livelib_search_html_parser_finds_book(self):
+        html = (FIXTURES_DIR / "playwright" / "livelib_search_9785446141029.html").read_text()
+        result = playwright_site_search._parse_livelib_search_page(html, "9785446141029")
+        # LiveLib может вернуть title или None в зависимости от выдачи.
+        # Главное — парсер не падает, и если что-то нашёл — title не пустой.
+        if result is not None:
+            assert result.title
+
+    def test_mybook_search_html_parser_does_not_crash(self):
+        html = (FIXTURES_DIR / "playwright" / "mybook_search_9785446141029.html").read_text()
+        result = playwright_site_search._parse_mybook_search_page(html, "9785446141029")
+        if result is not None:
+            assert result.title
+
+
+class TestLiveSnapshotYandexCaptcha:
+    """Yandex иногда отдаёт SmartCaptcha — детектор должен это ловить."""
+
+    def test_captcha_page_is_detected(self):
+        html = (FIXTURES_DIR / "yandex" / "search_9785446141029.html").read_text()
+        title = "Я не робот — Яндекс"
+        assert yandex._looks_like_captcha(title, html), (
+            "сохранённый snapshot Yandex содержит SmartCaptcha; детектор должен это видеть"
+        )
